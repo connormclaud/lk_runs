@@ -156,6 +156,31 @@ fn mean(vals: &[i64]) -> f64 {
     vals.iter().sum::<i64>() as f64 / vals.len() as f64
 }
 
+fn format_duration(total_s: i64) -> String {
+    let mut rem = total_s.max(0);
+    let d = rem / 86_400;
+    rem %= 86_400;
+    let h = rem / 3_600;
+    rem %= 3_600;
+    let m = rem / 60;
+    let s = rem % 60;
+
+    let mut out = String::new();
+    if d > 0 {
+        out.push_str(&format!("{d}d"));
+    }
+    if h > 0 {
+        out.push_str(&format!("{h}h"));
+    }
+    if m > 0 {
+        out.push_str(&format!("{m}m"));
+    }
+    if s > 0 || out.is_empty() {
+        out.push_str(&format!("{s}s"));
+    }
+    out
+}
+
 fn format_maps(session: &[Cluster]) -> String {
     let mut counts: HashMap<&str, usize> = HashMap::new();
     let labels = ["ma0", "ma1", "ma2", "ma3"];
@@ -327,10 +352,11 @@ fn main() -> Result<()> {
 
         println!();
         println!(
-            "=== Summary: {} completed runs across {} sessions ({:.1} min) ===",
+            "=== Summary: {} completed runs across {} sessions ({:.1} min, {}) ===",
             all_deltas.len(),
             filtered.len(),
-            total_s as f64 / 60.0
+            total_s as f64 / 60.0,
+            format_duration(total_s)
         );
         println!(
             "  Overall:  median={:.1}s  mean={:.1}s  pace={:.1} runs/hr",
@@ -427,5 +453,13 @@ mod tests {
         assert_eq!(percentile(&v, 0.5), 30.0);
         assert_eq!(percentile(&v, 0.25), 20.0);
         assert_eq!(percentile(&v, 0.75), 40.0);
+    }
+
+    #[test]
+    fn format_duration_units() {
+        assert_eq!(format_duration(0), "0s");
+        assert_eq!(format_duration(45), "45s");
+        assert_eq!(format_duration(32_232), "8h57m12s");
+        assert_eq!(format_duration(86_400 + 5 * 3_600 + 22 * 60 + 30), "1d5h22m30s");
     }
 }
