@@ -1,7 +1,10 @@
 use std::collections::HashSet;
 use std::env;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration as StdDuration;
 
 use anyhow::{Context, Result};
 use chrono::{Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime};
@@ -51,6 +54,10 @@ struct Args {
     /// Print individual runs under each session
     #[arg(long)]
     runs: bool,
+
+    /// Tail live blz-log.txt and print each run as it completes
+    #[arg(long)]
+    watch: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -77,12 +84,14 @@ struct SaveCluster {
     start_dt: NaiveDateTime,
     has_char: bool,
     has_settings: bool,
+    has_shared_stash: bool,
 }
 
 #[derive(Clone, Debug)]
 enum RawEvent {
     SaveChar(NaiveDateTime, i64),
     SaveSettings(NaiveDateTime, i64),
+    SaveSharedStash(NaiveDateTime, i64),
     ZoneMesh(i64),
 }
 
@@ -189,6 +198,8 @@ fn parse_blz_log_str(content: &str, character: &str, fallback_year: i32) -> Opti
                 raw_events.push(RawEvent::SaveChar(dt, ms));
             } else if line.contains("Mounting Settings at ") {
                 raw_events.push(RawEvent::SaveSettings(dt, ms));
+            } else if line.contains("Mounting ModernSharedStash") {
+                raw_events.push(RawEvent::SaveSharedStash(dt, ms));
             }
         }
     }
@@ -208,16 +219,18 @@ fn parse_blz_log_str(content: &str, character: &str, fallback_year: i32) -> Opti
                     timeline.push(TimelineEvent::Mesh(ms));
                 }
             }
-            RawEvent::SaveChar(dt, ms) | RawEvent::SaveSettings(dt, ms) => {
+            RawEvent::SaveChar(dt, ms)
+            | RawEvent::SaveSettings(dt, ms)
+            | RawEvent::SaveSharedStash(dt, ms) => {
                 let is_char = matches!(ev, RawEvent::SaveChar(_, _));
+                let is_settings = matches!(ev, RawEvent::SaveSettings(_, _));
+                let is_stash = matches!(ev, RawEvent::SaveSharedStash(_, _));
                 let merged = match timeline.last_mut() {
                     Some(TimelineEvent::Save(c)) if ms - c.end_ms <= CLUSTER_WINDOW_MS => {
                         c.end_ms = ms;
-                        if is_char {
-                            c.has_char = true;
-                        } else {
-                            c.has_settings = true;
-                        }
+                        c.has_char |= is_char;
+                        c.has_settings |= is_settings;
+                        c.has_shared_stash |= is_stash;
                         true
                     }
                     _ => false,
@@ -228,7 +241,8 @@ fn parse_blz_log_str(content: &str, character: &str, fallback_year: i32) -> Opti
                         end_ms: ms,
                         start_dt: dt,
                         has_char: is_char,
-                        has_settings: !is_char,
+                        has_settings: is_settings,
+                        has_shared_stash: is_stash,
                     }));
                 }
             }
@@ -239,7 +253,7 @@ fn parse_blz_log_str(content: &str, character: &str, fallback_year: i32) -> Opti
     let mut prev_exit_ms: Option<i64> = None;
     let mut current_mesh_ms: Option<i64> = None;
     let mut current_enter_ms: Option<i64> = None;
-    let mut mid_saves: usize = 0;
+    let mut mid_stash_saves: usize = 0;
 
     for ev in timeline {
         match ev {
@@ -274,18 +288,19 @@ fn parse_blz_log_str(content: &str, character: &str, fallback_year: i32) -> Opti
                         total_ms,
                         load_ms,
                         ingame_ms,
-                        has_stash: mid_saves > 0,
+                        has_stash: mid_stash_saves > 0,
                     });
 
                     prev_exit_ms = Some(exit_ms);
                     current_mesh_ms = None;
                     current_enter_ms = None;
-                    mid_saves = 0;
-                } else if c.has_char {
-                    if current_enter_ms.is_none() {
+                    mid_stash_saves = 0;
+                } else {
+                    if c.has_char && current_enter_ms.is_none() {
                         current_enter_ms = Some(c.start_ms);
-                    } else {
-                        mid_saves += 1;
+                    }
+                    if c.has_shared_stash {
+                        mid_stash_saves += 1;
                     }
                 }
             }
@@ -398,10 +413,133 @@ fn format_duration(total_s: i64) -> String {
     out
 }
 
+fn format_opt_sec(ms: Option<i64>) -> String {
+    match ms {
+        Some(v) => format!("{:5.2}s", v as f64 / 1000.0),
+        None => "    - ".to_string(),
+    }
+}
+
+fn format_watch_line(idx: usize, runs: &[LogRun]) -> String {
+    let r = &runs[idx];
+    let slice = &runs[..=idx];
+
+    let mut totals: Vec<f64> = slice
+        .iter()
+        .filter_map(|x| x.total_ms.map(|v| v as f64 / 1000.0))
+        .collect();
+    let mut loads: Vec<f64> = slice
+        .iter()
+        .filter_map(|x| x.load_ms.map(|v| v as f64 / 1000.0))
+        .collect();
+    let mut ingames: Vec<f64> = slice
+        .iter()
+        .filter_map(|x| x.ingame_ms.map(|v| v as f64 / 1000.0))
+        .collect();
+
+    totals.sort_by(|a, b| a.total_cmp(b));
+    loads.sort_by(|a, b| a.total_cmp(b));
+    ingames.sort_by(|a, b| a.total_cmp(b));
+
+    let med_tot = if totals.is_empty() {
+        "    - ".to_string()
+    } else {
+        format!("{:5.2}s", percentile(&totals, 0.50))
+    };
+    let med_load = if loads.is_empty() {
+        "    - ".to_string()
+    } else {
+        format!("{:5.2}s", percentile(&loads, 0.50))
+    };
+    let med_ig = if ingames.is_empty() {
+        "    - ".to_string()
+    } else {
+        format!("{:5.2}s", percentile(&ingames, 0.50))
+    };
+    let total_s: f64 = totals.iter().copied().fold(0.0, |a, b| a + b);
+    let rph = if total_s > 0.0 {
+        totals.len() as f64 / (total_s / 3600.0)
+    } else {
+        0.0
+    };
+    let tag = if r.has_stash { "  [stash]" } else { "" };
+
+    format!(
+        "{:>3}  {}  {} {} {} | {} {} {} {:>5.1}{}",
+        idx + 1,
+        r.exit_dt.format("%H:%M:%S"),
+        format_opt_sec(r.total_ms),
+        format_opt_sec(r.load_ms),
+        format_opt_sec(r.ingame_ms),
+        med_tot,
+        med_load,
+        med_ig,
+        rph,
+        tag
+    )
+}
+
+fn watch_live_log(live_log: &Path, character: &str) -> Result<()> {
+    println!("Watching {} (char: {character})", live_log.display());
+    println!(
+        "{:>3}  {:<8}  {:>6} {:>6} {:>6} | {:>6} {:>6} {:>6} {:>5}",
+        "#", "Time", "Total", "Load", "InGame", "Med", "Load", "InGame", "Run/h"
+    );
+    let _ = io::stdout().flush();
+
+    let mut last_len: Option<u64> = None;
+    let mut last_session_start: Option<NaiveDateTime> = None;
+    let mut printed_runs: usize = 0;
+
+    loop {
+        if let Ok(meta) = fs::metadata(live_log) {
+            let len = meta.len();
+            if last_len != Some(len) {
+                let truncated = last_len.is_some_and(|prev| len < prev);
+                last_len = Some(len);
+
+                if let Ok(content) = fs::read_to_string(live_log) {
+                    let fallback_year = Local::now().year();
+                    if let Some(sess) = parse_blz_log_str(&content, character, fallback_year) {
+                        let new_session = truncated
+                            || last_session_start.is_some_and(|prev| prev != sess.start_dt);
+                        if new_session {
+                            println!(
+                                "--- New session ({} build {}) ---",
+                                sess.start_dt.format("%Y-%m-%d %H:%M"),
+                                sess.build.as_deref().unwrap_or("-")
+                            );
+                            printed_runs = 0;
+                        }
+                        last_session_start = Some(sess.start_dt);
+
+                        if sess.runs.len() > printed_runs {
+                            for i in printed_runs..sess.runs.len() {
+                                println!("{}", format_watch_line(i, &sess.runs));
+                            }
+                            let _ = io::stdout().flush();
+                            printed_runs = sess.runs.len();
+                        }
+                    } else if truncated {
+                        printed_runs = 0;
+                        last_session_start = None;
+                    }
+                }
+            }
+        }
+        thread::sleep(StdDuration::from_millis(250));
+    }
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
-    let archive_dir = args.log_dir.unwrap_or_else(default_archive_dir);
     let live_log = args.live_log.unwrap_or_else(default_live_log_path);
+
+    if args.watch {
+        return watch_live_log(&live_log, &args.char);
+    }
+
+    let archive_dir = args.log_dir.unwrap_or_else(default_archive_dir);
     let sessions = load_log_sessions(&archive_dir, &live_log, &args.char)?;
 
     let cutoff_dt = args.days.map(|d| (Local::now() - Duration::days(d)).naive_local());
@@ -689,11 +827,12 @@ mod tests {
 12/8 22:24:12.448  [SaveSystem/4] [<>:0]: Mounting Settings at c:/users/steamuser/Saved Games/Diablo II Resurrected in mode 4
 12/8 22:24:18.129  [Render/4] [<>:0]: Mesh vertex format is invalid. Filename: 'data/hd/objects/shrines_other/deer_shrine/model/fx_cloth_lod0.model'
 12/8 22:24:19.052  [SaveSystem/4] [<>:0]: Mounting sork at c:/users/steamuser/Saved Games/Diablo II Resurrected in mode 4
-12/8 22:24:36.698  [SaveSystem/4] [<>:0]: Mounting sork at c:/users/steamuser/Saved Games/Diablo II Resurrected in mode 4
+12/8 22:24:36.698  [SaveSystem/4] [<>:0]: Mounting ModernSharedStashSoftCoreV2 at c:/users/steamuser/Saved Games/Diablo II Resurrected in mode 4
 12/8 22:24:39.750  [SaveSystem/4] [<>:0]: Mounting sork at c:/users/steamuser/Saved Games/Diablo II Resurrected in mode 4
 12/8 22:24:39.791  [SaveSystem/4] [<>:0]: Mounting Settings at c:/users/steamuser/Saved Games/Diablo II Resurrected in mode 4
 12/8 22:24:44.750  [Render/4] [<>:0]: Mesh vertex format is invalid. Filename: 'deer_shrine'
 12/8 22:24:45.750  [SaveSystem/4] [<>:0]: Mounting sork at c:/users/steamuser/Saved Games/Diablo II Resurrected in mode 4
+12/8 22:24:59.000  [SaveSystem/4] [<>:0]: Mounting sork at c:/users/steamuser/Saved Games/Diablo II Resurrected in mode 4
 12/8 22:25:01.750  [SaveSystem/4] [<>:0]: Mounting sork at c:/users/steamuser/Saved Games/Diablo II Resurrected in mode 4
 12/8 22:25:01.780  [SaveSystem/4] [<>:0]: Mounting Settings at c:/users/steamuser/Saved Games/Diablo II Resurrected in mode 4
 ";
@@ -738,6 +877,33 @@ mod tests {
         assert_eq!(percentile(&v, 0.5), 30.0);
         assert_eq!(percentile(&v, 0.25), 20.0);
         assert_eq!(percentile(&v, 0.75), 40.0);
+    }
+
+    #[test]
+    fn format_watch_line_shows_running_stats() {
+        let dt = NaiveDateTime::parse_from_str("2026-12-08 23:00:11", "%Y-%m-%d %H:%M:%S").unwrap();
+        let runs = vec![
+            LogRun {
+                exit_dt: dt,
+                total_ms: None,
+                load_ms: None,
+                ingame_ms: Some(18_800),
+                has_stash: false,
+            },
+            LogRun {
+                exit_dt: dt,
+                total_ms: Some(24_000),
+                load_ms: Some(5_000),
+                ingame_ms: Some(19_000),
+                has_stash: true,
+            },
+        ];
+        let line = format_watch_line(1, &runs);
+        assert!(line.contains("24.00s"));
+        assert!(line.contains("5.00s"));
+        assert!(line.contains("19.00s"));
+        assert!(line.contains("150.0"));
+        assert!(line.contains("[stash]"));
     }
 
     #[test]
