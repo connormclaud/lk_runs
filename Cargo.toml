@@ -7,7 +7,6 @@ edition = "2024"
 anyhow = "1"
 chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
-rusqlite = "0.43"
 
 [profile.release]
 lto = true

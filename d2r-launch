@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -u
+
+LOG="${D2R_LOG:-$HOME/.local/share/Steam/steamapps/common/Diablo II Resurrected/blz-log.txt}"
+ARCHIVE_DIR="${D2R_LOG_ARCHIVE_DIR:-$HOME/SynologyDrive/games/d2r-logs}"
+
+if [ -s "$LOG" ]; then
+    mkdir -p "$ARCHIVE_DIR"
+    ts="$(date -r "$LOG" +%Y-%m-%d_%H%M%S)"
+    dest="$ARCHIVE_DIR/blz-log-$ts.txt"
+    [ -e "$dest" ] || cp -p "$LOG" "$dest"
+fi
+
+exec "$@"
