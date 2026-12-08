@@ -1,17 +1,15 @@
+mod watch;
+
 use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::thread;
-use std::time::Duration as StdDuration;
 
 use anyhow::{Context, Result};
 use chrono::{Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime};
 use clap::Parser;
 use comfy_table::{
-    Attribute, Cell, CellAlignment, Color, Table, modifiers::UTF8_ROUND_CORNERS,
-    presets::UTF8_FULL_CONDENSED,
+    Attribute, Cell, CellAlignment, Color, Table, presets::UTF8_HORIZONTAL_ONLY,
 };
 use owo_colors::OwoColorize;
 
@@ -61,42 +59,51 @@ struct Args {
     #[arg(long)]
     runs: bool,
 
-    /// Tail live blz-log.txt and print each run as it completes
+    /// Launch live ratatui dashboard tailing blz-log.txt
     #[arg(long)]
     watch: bool,
 }
 
 #[derive(Clone, Debug)]
-struct LogRun {
-    exit_dt: NaiveDateTime,
-    total_ms: Option<i64>,
-    load_ms: Option<i64>,
-    ingame_ms: Option<i64>,
-    has_stash: bool,
-    is_menu_pause: bool,
+pub(crate) struct LogRun {
+    pub(crate) exit_dt: NaiveDateTime,
+    pub(crate) total_ms: Option<i64>,
+    pub(crate) load_ms: Option<i64>,
+    pub(crate) ingame_ms: Option<i64>,
+    pub(crate) has_stash: bool,
+    pub(crate) is_menu_pause: bool,
 }
 
 #[derive(Clone, Debug)]
-struct LogSession {
-    start_dt: NaiveDateTime,
-    end_dt: NaiveDateTime,
-    runs: Vec<LogRun>,
+pub(crate) struct LogSession {
+    pub(crate) start_dt: NaiveDateTime,
+    pub(crate) end_dt: NaiveDateTime,
+    pub(crate) runs: Vec<LogRun>,
 }
 
 #[derive(Clone, Debug)]
-struct SessionStats {
-    best_s: Option<f64>,
-    med_s: Option<f64>,
-    p25_s: Option<f64>,
-    p75_s: Option<f64>,
-    load_med_s: Option<f64>,
-    load_p10_s: Option<f64>,
-    menu_pauses: usize,
-    ingame_med_s: Option<f64>,
-    wall_s: f64,
-    active_pct: Option<f64>,
-    rph: f64,
-    drift_s: Option<f64>,
+pub(crate) struct SessionStats {
+    pub(crate) best_s: Option<f64>,
+    pub(crate) med_s: Option<f64>,
+    pub(crate) p25_s: Option<f64>,
+    pub(crate) p75_s: Option<f64>,
+    pub(crate) load_med_s: Option<f64>,
+    pub(crate) load_p10_s: Option<f64>,
+    pub(crate) menu_pauses: usize,
+    pub(crate) ingame_med_s: Option<f64>,
+    pub(crate) active_s: f64,
+    pub(crate) wall_s: f64,
+    pub(crate) active_pct: Option<f64>,
+    pub(crate) rph: f64,
+    pub(crate) drift_s: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct TimeBudget {
+    pub(crate) load_s: f64,
+    pub(crate) ingame_s: f64,
+    pub(crate) pause_s: f64,
+    pub(crate) total_s: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -155,7 +162,11 @@ fn parse_line_ts(line: &str, year: i32) -> Option<NaiveDateTime> {
     Some(NaiveDateTime::new(date, time))
 }
 
-fn parse_blz_log_str(content: &str, character: &str, fallback_year: i32) -> Option<LogSession> {
+pub(crate) fn parse_blz_log_str(
+    content: &str,
+    character: &str,
+    fallback_year: i32,
+) -> Option<LogSession> {
     let mut year = fallback_year;
     let mut session_start: Option<NaiveDateTime> = None;
 
@@ -223,7 +234,8 @@ fn parse_blz_log_str(content: &str, character: &str, fallback_year: i32) -> Opti
     for ev in raw_events {
         match ev {
             RawEvent::ZoneMesh(ms) => {
-                let dup = matches!(timeline.last(), Some(TimelineEvent::Mesh(prev)) if ms - prev < 500);
+                let dup =
+                    matches!(timeline.last(), Some(TimelineEvent::Mesh(prev)) if ms - prev < 500);
                 if !dup {
                     timeline.push(TimelineEvent::Mesh(ms));
                 }
@@ -410,7 +422,7 @@ fn compute_drift(chronological_totals: &[f64]) -> Option<f64> {
     Some(percentile(&second, 0.50) - percentile(&first, 0.50))
 }
 
-fn compute_stats(runs: &[LogRun]) -> SessionStats {
+pub(crate) fn compute_stats(runs: &[LogRun]) -> SessionStats {
     let mut chrono_totals: Vec<f64> = Vec::new();
     let mut clean_loads: Vec<f64> = Vec::new();
     let mut ingames: Vec<f64> = Vec::new();
@@ -434,7 +446,7 @@ fn compute_stats(runs: &[LogRun]) -> SessionStats {
 
     let drift_s = compute_drift(&chrono_totals);
 
-    let mut totals = chrono_totals.clone();
+    let mut totals = chrono_totals;
     totals.sort_by(|a, b| a.total_cmp(b));
     clean_loads.sort_by(|a, b| a.total_cmp(b));
     ingames.sort_by(|a, b| a.total_cmp(b));
@@ -471,10 +483,39 @@ fn compute_stats(runs: &[LogRun]) -> SessionStats {
         load_p10_s: (!clean_loads.is_empty()).then(|| percentile(&clean_loads, 0.10)),
         menu_pauses,
         ingame_med_s: (!ingames.is_empty()).then(|| percentile(&ingames, 0.50)),
+        active_s,
         wall_s,
         active_pct,
         rph,
         drift_s,
+    }
+}
+
+pub(crate) fn time_budget(runs: &[LogRun]) -> TimeBudget {
+    let mut load_s = 0.0_f64;
+    let mut ingame_s = 0.0_f64;
+    let mut pause_s = 0.0_f64;
+
+    for r in runs {
+        let (Some(l_ms), Some(ig_ms)) = (r.load_ms, r.ingame_ms) else {
+            continue;
+        };
+        if r.total_ms.is_none() {
+            continue;
+        }
+        if r.is_menu_pause {
+            pause_s += l_ms as f64 / 1000.0;
+        } else {
+            load_s += l_ms as f64 / 1000.0;
+        }
+        ingame_s += ig_ms as f64 / 1000.0;
+    }
+    let total_s = load_s + ingame_s + pause_s;
+    TimeBudget {
+        load_s,
+        ingame_s,
+        pause_s,
+        total_s,
     }
 }
 
@@ -516,6 +557,29 @@ fn bar(pct: f64, width: usize) -> String {
     s
 }
 
+fn format_budget_bar(b: &TimeBudget, width: usize) -> String {
+    if b.total_s <= 0.0 {
+        return String::new();
+    }
+    let lp = 100.0 * b.load_s / b.total_s;
+    let ip = 100.0 * b.ingame_s / b.total_s;
+    let pp = 100.0 * b.pause_s / b.total_s;
+
+    let wl = ((lp / 100.0) * width as f64).round() as usize;
+    let wp = ((pp / 100.0) * width as f64).round() as usize;
+    let wi = width.saturating_sub(wl + wp);
+
+    format!(
+        "{}{}{}  {}  {}  {}",
+        "█".repeat(wl).cyan(),
+        "█".repeat(wi).green(),
+        "█".repeat(wp).yellow(),
+        format!("Load {lp:.0}%").cyan(),
+        format!("InGame {ip:.0}%").green(),
+        format!("Pause {pp:.0}%").yellow()
+    )
+}
+
 fn format_duration(total_s: i64) -> String {
     let mut rem = total_s.max(0);
     let d = rem / 86_400;
@@ -541,10 +605,10 @@ fn format_duration(total_s: i64) -> String {
     out
 }
 
-fn format_opt_sec(ms: Option<i64>) -> String {
+fn format_opt_sec1(ms: Option<i64>) -> String {
     match ms {
-        Some(v) => format!("{:5.2}s", v as f64 / 1000.0),
-        None => "    - ".to_string(),
+        Some(v) => format!("{:4.1}s", v as f64 / 1000.0),
+        None => "   - ".to_string(),
     }
 }
 
@@ -557,161 +621,10 @@ fn format_drift_plain(drift: Option<f64>) -> String {
 
 fn format_drift_colored(drift: Option<f64>) -> String {
     match drift {
-        Some(d) if d <= -0.3 => format!("{:>+5.1}s", d).green().to_string(),
-        Some(d) if d >= 0.5 => format!("{:>+5.1}s", d).yellow().to_string(),
-        Some(d) => format!("{:>+5.1}s", d).dimmed().to_string(),
-        None => "    - ".dimmed().to_string(),
-    }
-}
-
-fn format_watch_line(idx: usize, runs: &[LogRun]) -> String {
-    let r = &runs[idx];
-    let slice = &runs[..=idx];
-    let st = compute_stats(slice);
-
-    let prev_best = runs[..idx]
-        .iter()
-        .filter_map(|x| x.total_ms)
-        .min();
-    let is_pb = match (r.total_ms, prev_best) {
-        (Some(cur), Some(pb)) => cur < pb,
-        _ => false,
-    };
-
-    let tot_raw = format_opt_sec(r.total_ms);
-    let tot_col = if is_pb {
-        tot_raw.bright_green().bold().to_string()
-    } else if r.is_menu_pause {
-        tot_raw.yellow().to_string()
-    } else {
-        tot_raw
-    };
-
-    let load_raw = format_opt_sec(r.load_ms);
-    let load_col = if r.is_menu_pause {
-        load_raw.yellow().to_string()
-    } else if r.load_ms.is_some() {
-        load_raw.cyan().to_string()
-    } else {
-        load_raw.dimmed().to_string()
-    };
-
-    let ig_raw = format_opt_sec(r.ingame_ms);
-
-    let best_col = st
-        .best_s
-        .map(|v| format!("{v:5.2}s").green().to_string())
-        .unwrap_or_else(|| "    - ".dimmed().to_string());
-    let med_col = st
-        .med_s
-        .map(|v| format!("{v:5.2}s").bold().to_string())
-        .unwrap_or_else(|| "    - ".dimmed().to_string());
-    let iqr_col = match (st.p25_s, st.p75_s) {
-        (Some(a), Some(b)) => format!("{a:4.1}-{b:4.1}s"),
-        _ => "   -      ".dimmed().to_string(),
-    };
-    let load_floor = match (st.load_med_s, st.load_p10_s) {
-        (Some(m), Some(p)) => format!("{m:4.2}({p:4.2})").cyan().to_string(),
-        _ => "    -     ".dimmed().to_string(),
-    };
-
-    let recent: Vec<f64> = slice
-        .iter()
-        .filter_map(|x| x.total_ms.map(|v| v as f64 / 1000.0))
-        .collect();
-    let spark = sparkline(&recent, 12);
-
-    let mut tags = String::new();
-    if is_pb {
-        tags.push_str(&format!(" {}", "★PB".bright_green().bold()));
-    }
-    if r.has_stash {
-        tags.push_str(&format!(" {}", "[stash]".magenta()));
-    }
-    if r.is_menu_pause {
-        tags.push_str(&format!(" {}", "[pause]".yellow()));
-    }
-
-    format!(
-        "{:>3}  {}  {} {} {} │ {} {} {} {} {:>5.1} {} {}{}",
-        idx + 1,
-        r.exit_dt.format("%H:%M:%S").to_string().dimmed(),
-        tot_col,
-        load_col,
-        ig_raw,
-        best_col,
-        med_col,
-        iqr_col,
-        load_floor,
-        st.rph,
-        format_drift_colored(st.drift_s),
-        spark.bright_blue(),
-        tags
-    )
-}
-
-fn watch_live_log(live_log: &Path, character: &str) -> Result<()> {
-    println!(
-        "{} {} {}",
-        "Watching".bold().cyan(),
-        live_log.display(),
-        format!("(char: {character})").dimmed()
-    );
-    println!(
-        "{}",
-        format!(
-            "{:>3}  {:<8}  {:>6} {:>6} {:>6} │ {:>6} {:>6} {:>10} {:>10} {:>5} {:>6} {}",
-            "#", "Time", "Total", "Load", "InGame", "Best", "Med", "p25-p75", "Load(p10)", "Run/h",
-            "Drift", "Trend"
-        )
-        .bold()
-    );
-    let _ = io::stdout().flush();
-
-    let mut last_len: Option<u64> = None;
-    let mut last_session_start: Option<NaiveDateTime> = None;
-    let mut printed_runs: usize = 0;
-
-    loop {
-        if let Ok(meta) = fs::metadata(live_log) {
-            let len = meta.len();
-            if last_len != Some(len) {
-                let truncated = last_len.is_some_and(|prev| len < prev);
-                last_len = Some(len);
-
-                if let Ok(content) = fs::read_to_string(live_log) {
-                    let fallback_year = Local::now().year();
-                    if let Some(sess) = parse_blz_log_str(&content, character, fallback_year) {
-                        let new_session = truncated
-                            || last_session_start.is_some_and(|prev| prev != sess.start_dt);
-                        if new_session {
-                            println!(
-                                "{}",
-                                format!(
-                                    "─── New session ({}) ───",
-                                    sess.start_dt.format("%Y-%m-%d %H:%M")
-                                )
-                                .dimmed()
-                            );
-                            printed_runs = 0;
-                        }
-                        last_session_start = Some(sess.start_dt);
-
-                        if sess.runs.len() > printed_runs {
-                            for i in printed_runs..sess.runs.len() {
-                                println!("{}", format_watch_line(i, &sess.runs));
-                            }
-                            let _ = io::stdout().flush();
-                            printed_runs = sess.runs.len();
-                        }
-                    } else if truncated {
-                        printed_runs = 0;
-                        last_session_start = None;
-                    }
-                }
-            }
-        }
-        thread::sleep(StdDuration::from_millis(250));
+        Some(d) if d <= -0.3 => format!("{d:+.1}s").green().to_string(),
+        Some(d) if d >= 0.5 => format!("{d:+.1}s").yellow().to_string(),
+        Some(d) => format!("{d:+.1}s").dimmed().to_string(),
+        None => "-".dimmed().to_string(),
     }
 }
 
@@ -724,7 +637,7 @@ fn main() -> Result<()> {
     let live_log = args.live_log.unwrap_or_else(default_live_log_path);
 
     if args.watch {
-        return watch_live_log(&live_log, &args.char);
+        return watch::run(&live_log, &args.char);
     }
 
     let archive_dir = args.log_dir.unwrap_or_else(default_archive_dir);
@@ -768,23 +681,21 @@ fn main() -> Result<()> {
     }
 
     let mut table = Table::new();
-    table
-        .load_preset(UTF8_FULL_CONDENSED)
-        .apply_modifier(UTF8_ROUND_CORNERS)
-        .set_header(vec![
-            Cell::new("Date").add_attribute(Attribute::Bold),
-            Cell::new("Start-End").add_attribute(Attribute::Bold),
-            rcell("Runs").add_attribute(Attribute::Bold),
-            rcell("Best").add_attribute(Attribute::Bold),
-            rcell("Med").add_attribute(Attribute::Bold),
-            rcell("p25-p75").add_attribute(Attribute::Bold),
-            rcell("Load(p10)").add_attribute(Attribute::Bold),
-            rcell("InGame").add_attribute(Attribute::Bold),
-            rcell("Run/h").add_attribute(Attribute::Bold),
-            rcell("Act%").add_attribute(Attribute::Bold),
-            rcell("Drift").add_attribute(Attribute::Bold),
-        ]);
+    table.load_style(UTF8_HORIZONTAL_ONLY).set_header(vec![
+        Cell::new("Start").add_attribute(Attribute::Bold),
+        rcell("Dur").add_attribute(Attribute::Bold),
+        rcell("Runs").add_attribute(Attribute::Bold),
+        rcell("Best").add_attribute(Attribute::Bold),
+        rcell("Med").add_attribute(Attribute::Bold),
+        rcell("p25-p75").add_attribute(Attribute::Bold),
+        rcell("Load(p10)").add_attribute(Attribute::Bold),
+        rcell("InGame").add_attribute(Attribute::Bold),
+        rcell("Run/h").add_attribute(Attribute::Bold),
+        rcell("Act%").add_attribute(Attribute::Bold),
+        rcell("Drift").add_attribute(Attribute::Bold),
+    ]);
 
+    let mut all_runs: Vec<LogRun> = Vec::new();
     let mut all_chrono_totals: Vec<f64> = Vec::new();
     let mut all_clean_loads: Vec<f64> = Vec::new();
     let mut all_ingame: Vec<f64> = Vec::new();
@@ -792,11 +703,13 @@ fn main() -> Result<()> {
     let mut stash_total: Vec<f64> = Vec::new();
     let mut total_menu_pauses = 0usize;
     let mut total_wall_s = 0.0_f64;
+    let mut prev_date: Option<NaiveDate> = None;
 
     for s in &filtered {
         let st = compute_stats(&s.runs);
         total_menu_pauses += st.menu_pauses;
         total_wall_s += st.wall_s;
+        all_runs.extend(s.runs.iter().cloned());
 
         for r in &s.runs {
             if let Some(ms) = r.total_ms {
@@ -818,6 +731,15 @@ fn main() -> Result<()> {
             }
         }
 
+        let date = s.start_dt.date();
+        let start_str = if prev_date == Some(date) {
+            format!("           {}", s.start_dt.format("%H:%M"))
+        } else {
+            prev_date = Some(date);
+            s.start_dt.format("%Y-%m-%d %H:%M").to_string()
+        };
+        let dur_str = format_duration(st.active_s.round() as i64);
+
         let best_cell = match st.best_s {
             Some(v) => rcell(format!("{v:.1}s")).fg(Color::Green),
             None => rcell("-").fg(Color::DarkGrey),
@@ -837,13 +759,13 @@ fn main() -> Result<()> {
                 } else {
                     String::new()
                 };
-                rcell(format!("{m:.2}({p:.2}){suffix}")).fg(Color::Cyan)
+                rcell(format!("{m:.1}({p:.1}){suffix}")).fg(Color::Cyan)
             }
             _ if st.menu_pauses > 0 => rcell(format!("{}p", st.menu_pauses)).fg(Color::Yellow),
             _ => rcell("-").fg(Color::DarkGrey),
         };
         let ig_cell = match st.ingame_med_s {
-            Some(v) => rcell(format!("{v:.2}s")),
+            Some(v) => rcell(format!("{v:.1}s")),
             None => rcell("-").fg(Color::DarkGrey),
         };
         let rph_cell = if st.rph > 0.0 {
@@ -865,12 +787,8 @@ fn main() -> Result<()> {
         };
 
         table.add_row(vec![
-            Cell::new(s.start_dt.format("%Y-%m-%d").to_string()),
-            Cell::new(format!(
-                "{}-{}",
-                s.start_dt.format("%H:%M"),
-                s.end_dt.format("%H:%M")
-            )),
+            Cell::new(start_str),
+            rcell(dur_str),
             rcell(s.runs.len().to_string()),
             best_cell,
             med_cell,
@@ -887,6 +805,7 @@ fn main() -> Result<()> {
 
     if args.runs {
         for s in &filtered {
+            let st = compute_stats(&s.runs);
             println!(
                 "\n{}",
                 format!(
@@ -898,6 +817,19 @@ fn main() -> Result<()> {
                 .bold()
             );
             for (idx, r) in s.runs.iter().enumerate() {
+                let delta = match (r.total_ms, st.med_s) {
+                    (Some(ms), Some(m)) => {
+                        let d = ms as f64 / 1000.0 - m;
+                        if d <= -0.5 {
+                            format!("{d:+5.1}s").green().to_string()
+                        } else if d >= 1.0 {
+                            format!("{d:+5.1}s").yellow().to_string()
+                        } else {
+                            format!("{d:+5.1}s").dimmed().to_string()
+                        }
+                    }
+                    _ => "    - ".dimmed().to_string(),
+                };
                 let mut tags = String::new();
                 if r.has_stash {
                     tags.push_str(&format!(" {}", "[stash]".magenta()));
@@ -906,12 +838,13 @@ fn main() -> Result<()> {
                     tags.push_str(&format!(" {}", "[pause]".yellow()));
                 }
                 println!(
-                    "  {:>3}  {}  total={}  load={}  ingame={}{}",
+                    "  {:>3}  {}  {} ({})  load={}  ingame={}{}",
                     idx + 1,
                     r.exit_dt.format("%H:%M:%S").to_string().dimmed(),
-                    format_opt_sec(r.total_ms),
-                    format_opt_sec(r.load_ms).cyan(),
-                    format_opt_sec(r.ingame_ms),
+                    format_opt_sec1(r.total_ms).bold(),
+                    delta,
+                    format_opt_sec1(r.load_ms).cyan(),
+                    format_opt_sec1(r.ingame_ms),
                     tags
                 );
             }
@@ -952,15 +885,19 @@ fn main() -> Result<()> {
 
         if !all_total.is_empty() {
             println!(
-                "  {}  best={}  med={}  mean={:.2}s  p25-p75={:.1}-{:.1}s  pace={}",
+                "  {}  best={}  med={}  mean={:.1}s  p25-p75={:.1}-{:.1}s  pace={}",
                 "Overall ".bold(),
-                format!("{:.2}s", all_total[0]).green().bold(),
-                format!("{:.2}s", percentile(&all_total, 0.50)).bold(),
+                format!("{:.1}s", all_total[0]).green().bold(),
+                format!("{:.1}s", percentile(&all_total, 0.50)).bold(),
                 mean(&all_total),
                 percentile(&all_total, 0.25),
                 percentile(&all_total, 0.75),
                 format!("{:.1}/hr", all_total.len() as f64 / (total_s / 3600.0)).bright_cyan()
             );
+            let budget = time_budget(&all_runs);
+            if budget.total_s > 0.0 {
+                println!("  {}  {}", "Budget  ".bold(), format_budget_bar(&budget, 28));
+            }
             println!(
                 "  {}  {}  drift={}",
                 "Trend   ".bold(),
@@ -971,17 +908,19 @@ fn main() -> Result<()> {
         if !all_clean_loads.is_empty() || total_menu_pauses > 0 {
             let floor_str = if !all_clean_loads.is_empty() {
                 format!(
-                    "p10={}  med={}  mean={:.2}s  min={:.2}s",
-                    format!("{:.2}s", percentile(&all_clean_loads, 0.10)).cyan().bold(),
-                    format!("{:.2}s", percentile(&all_clean_loads, 0.50)).cyan(),
-                    mean(&all_clean_loads),
+                    "p10={}  med={}  min={:.1}s",
+                    format!("{:.1}s", percentile(&all_clean_loads, 0.10)).cyan().bold(),
+                    format!("{:.1}s", percentile(&all_clean_loads, 0.50)).cyan(),
                     all_clean_loads[0]
                 )
             } else {
                 "no clean loads".dimmed().to_string()
             };
             let pause_str = if total_menu_pauses > 0 {
-                format!("  {}", format!("({total_menu_pauses} menu pauses >10s)").yellow())
+                format!(
+                    "  {}",
+                    format!("({total_menu_pauses} menu pauses >10s)").yellow()
+                )
             } else {
                 String::new()
             };
@@ -989,18 +928,17 @@ fn main() -> Result<()> {
         }
         if !all_ingame.is_empty() {
             println!(
-                "  {}  min={:.2}s  p25={:.2}s  med={:.2}s  mean={:.2}s  p75={:.2}s",
+                "  {}  min={:.1}s  p25={:.1}s  med={:.1}s  p75={:.1}s",
                 "In-Game ".bold(),
                 all_ingame[0],
                 percentile(&all_ingame, 0.25),
                 percentile(&all_ingame, 0.50),
-                mean(&all_ingame),
                 percentile(&all_ingame, 0.75)
             );
         }
         if !clean_total.is_empty() && !stash_total.is_empty() {
             println!(
-                "  {}  clean={} (med {:.2}s)  stash={} (med {:.2}s)",
+                "  {}  clean={} (med {:.1}s)  stash={} (med {:.1}s)",
                 "Stash   ".bold(),
                 clean_total.len(),
                 percentile(&clean_total, 0.50),
@@ -1022,6 +960,9 @@ fn main() -> Result<()> {
             println!("  {}", "Distribution:".bold());
             for &(lo, hi, label) in buckets {
                 let cnt = all_total.iter().filter(|&&d| d >= lo && d < hi).count();
+                if cnt == 0 {
+                    continue;
+                }
                 let pct = 100.0 * cnt as f64 / all_total.len() as f64;
                 println!(
                     "    {}  {}  {:>4} ({:4.1}%)",
@@ -1060,14 +1001,12 @@ mod tests {
         let sess = parse_blz_log_str(log, "sork", 2026).expect("session");
         assert_eq!(sess.runs.len(), 3);
 
-        // Run 2: clean load (5.719s) + shared stash
         let r2 = &sess.runs[1];
         assert_eq!(r2.total_ms, Some(27_340));
         assert_eq!(r2.load_ms, Some(5_719));
         assert!(!r2.is_menu_pause);
         assert!(r2.has_stash);
 
-        // Run 3: menu pause (16.000s > 10s), no stash
         let r3 = &sess.runs[2];
         assert_eq!(r3.load_ms, Some(16_000));
         assert!(r3.is_menu_pause);
@@ -1076,6 +1015,11 @@ mod tests {
         let st = compute_stats(&sess.runs);
         assert_eq!(st.menu_pauses, 1);
         assert_eq!(st.load_p10_s, Some(5.719));
+
+        let b = time_budget(&sess.runs);
+        assert!((b.load_s - 5.719).abs() < 1e-3);
+        assert!((b.pause_s - 16.0).abs() < 1e-3);
+        assert!(b.ingame_s > 30.0);
     }
 
     #[test]

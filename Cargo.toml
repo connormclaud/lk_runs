@@ -7,8 +7,9 @@ edition = "2024"
 anyhow = "1"
 chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
-comfy-table = "7"
+comfy-table = "8"
 owo-colors = "4"
+ratatui = "0.30"
 
 [profile.release]
 lto = true
