@@ -9,8 +9,9 @@ use ratatui::{
     crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
+    symbols::Marker,
     text::{Line, Span},
-    widgets::{Bar, BarChart, BarGroup, Block, Borders, Cell, Paragraph, Row, Table},
+    widgets::{Axis, Bar, BarChart, BarGroup, Block, Borders, Cell, Chart, Dataset, GraphType, Paragraph, Row, Table},
 };
 
 use crate::{LogRun, TimeBudget, compute_stats, parse_blz_log_str, time_budget};
@@ -93,15 +94,28 @@ fn event_loop(
 
 fn draw(f: &mut Frame, state: &WatchState, live_log: &Path, character: &str) {
     let area = f.area();
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
+    let show_trend = area.height >= 28;
+    let constraints: Vec<Constraint> = if show_trend {
+        vec![
+            Constraint::Length(3), // KPI strip
+            Constraint::Length(3), // Time budget bar
+            Constraint::Min(8),    // BarChart
+            Constraint::Length(8), // Rolling median trend
+            Constraint::Min(8),    // Recent runs table
+            Constraint::Length(1), // Footer
+        ]
+    } else {
+        vec![
             Constraint::Length(3), // KPI strip
             Constraint::Length(3), // Time budget bar
             Constraint::Min(9),    // BarChart
             Constraint::Min(8),    // Recent runs table
             Constraint::Length(1), // Footer
-        ])
+        ]
+    };
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(constraints)
         .split(area);
 
     let st = compute_stats(&state.runs);
@@ -110,7 +124,13 @@ fn draw(f: &mut Frame, state: &WatchState, live_log: &Path, character: &str) {
     draw_kpis(f, rows[0], &state.runs, &st);
     draw_budget(f, rows[1], &budget);
     draw_chart(f, rows[2], &state.runs, st.med_s, st.best_s);
-    draw_runs_table(f, rows[3], &state.runs, st.med_s, st.best_s);
+    let (table_idx, footer_idx) = if show_trend {
+        draw_rolling_median(f, rows[3], &state.runs, st.med_s);
+        (4, 5)
+    } else {
+        (3, 4)
+    };
+    draw_runs_table(f, rows[table_idx], &state.runs, st.med_s, st.best_s);
 
     let sess_str = state
         .session_start
@@ -124,7 +144,7 @@ fn draw(f: &mut Frame, state: &WatchState, live_log: &Path, character: &str) {
         ),
         Span::styled("   [q / Ctrl-C to quit]", Style::default().fg(Color::Gray)),
     ]));
-    f.render_widget(footer, rows[4]);
+    f.render_widget(footer, rows[footer_idx]);
 }
 
 fn kpi_card(title: &str, value: String, color: Color) -> Paragraph<'_> {
@@ -414,6 +434,135 @@ fn draw_chart(
     }
 }
 
+const ROLLING_WINDOW: usize = 10;
+
+fn median_f64(vals: &[f64]) -> f64 {
+    let mut s = vals.to_vec();
+    s.sort_by(|a, b| a.total_cmp(b));
+    let n = s.len();
+    if n % 2 == 1 {
+        s[n / 2]
+    } else {
+        0.5 * (s[n / 2 - 1] + s[n / 2])
+    }
+}
+
+fn rolling_median_series(runs: &[LogRun], window: usize) -> Vec<(f64, f64)> {
+    let timed: Vec<(usize, f64)> = runs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| r.total_ms.map(|ms| (i + 1, ms as f64 / 1000.0)))
+        .collect();
+    let vals: Vec<f64> = timed.iter().map(|(_, s)| *s).collect();
+    timed
+        .iter()
+        .enumerate()
+        .map(|(i, (num, _))| {
+            let start = i.saturating_sub(window - 1);
+            (*num as f64, median_f64(&vals[start..=i]))
+        })
+        .collect()
+}
+
+fn draw_rolling_median(f: &mut Frame, area: Rect, runs: &[LogRun], med_s: Option<f64>) {
+    let series = rolling_median_series(runs, ROLLING_WINDOW);
+    let title = match (series.last().map(|&(_, y)| y), med_s) {
+        (Some(cur), Some(m)) if series.len() >= 3 => {
+            let d = cur - m;
+            format!(" Rolling Median ({ROLLING_WINDOW}-run) — now {cur:.1}s ({d:+.1}s vs med) ")
+        }
+        (Some(cur), None) if series.len() >= 3 => {
+            format!(" Rolling Median ({ROLLING_WINDOW}-run) — now {cur:.1}s ")
+        }
+        _ => format!(" Rolling Median ({ROLLING_WINDOW}-run) "),
+    };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(Span::styled(title, Style::default().fg(Color::Gray)));
+
+    if series.len() < 3 || area.width < 16 || area.height < 4 {
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        let msg = Paragraph::new(Span::styled(
+            "Need at least 3 timed runs...",
+            Style::default().fg(Color::DarkGray),
+        ));
+        f.render_widget(msg, inner);
+        return;
+    }
+
+    let x_min = series.first().unwrap().0;
+    let x_max = series.last().unwrap().0;
+    let x_mid = ((x_min + x_max) / 2.0).round();
+
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &(_, y) in &series {
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    if let Some(m) = med_s {
+        min_y = min_y.min(m);
+        max_y = max_y.max(m);
+    }
+    let span = (max_y - min_y).max(2.0);
+    let pad = (span * 0.12).max(0.5);
+    let y_min = (min_y - pad).max(0.0);
+    let y_max = max_y + pad;
+    let y_mid = 0.5 * (y_min + y_max);
+
+    let ref_line: Vec<(f64, f64)> = med_s
+        .map(|m| vec![(x_min, m), (x_max, m)])
+        .unwrap_or_default();
+
+    let mut datasets = Vec::with_capacity(2);
+    if !ref_line.is_empty() {
+        datasets.push(
+            Dataset::default()
+                .marker(Marker::Braille)
+                .graph_type(GraphType::Line)
+                .style(Style::default().fg(Color::DarkGray))
+                .data(&ref_line),
+        );
+    }
+    datasets.push(
+        Dataset::default()
+            .marker(Marker::Braille)
+            .graph_type(GraphType::Line)
+            .style(Style::default().fg(Color::Cyan))
+            .data(&series),
+    );
+
+    let x_labels = vec![
+        Span::styled(format!("#{:.0}", x_min), Style::default().fg(Color::DarkGray)),
+        Span::styled(format!("#{:.0}", x_mid), Style::default().fg(Color::DarkGray)),
+        Span::styled(format!("#{:.0}", x_max), Style::default().fg(Color::DarkGray)),
+    ];
+    let y_labels = vec![
+        Span::styled(format!("{y_min:4.1}s"), Style::default().fg(Color::DarkGray)),
+        Span::styled(format!("{y_mid:4.1}s"), Style::default().fg(Color::DarkGray)),
+        Span::styled(format!("{y_max:4.1}s"), Style::default().fg(Color::DarkGray)),
+    ];
+
+    let chart = Chart::new(datasets)
+        .block(block)
+        .x_axis(
+            Axis::default()
+                .bounds([x_min, x_max])
+                .labels(x_labels)
+                .style(Style::default().fg(Color::DarkGray)),
+        )
+        .y_axis(
+            Axis::default()
+                .bounds([y_min, y_max])
+                .labels(y_labels)
+                .style(Style::default().fg(Color::DarkGray)),
+        );
+
+    f.render_widget(chart, area);
+}
+
 const MIN_TABLE_PANE_W: u16 = 56;
 const PANE_GAP_W: u16 = 3;
 
@@ -665,5 +814,33 @@ mod tests {
         assert_eq!(lines[1].matches("InGame").count(), 1);
         assert!(lines[2].contains("#86"));
         assert!(!lines[2].contains("#74"));
+    }
+
+    #[test]
+    fn rolling_median_ignores_single_stash_spike() {
+        let mut runs = sample_runs(12);
+        for r in &mut runs {
+            r.total_ms = Some(24_000);
+        }
+        // Single 72s stash spike should not move the 10-run rolling median off 24.0s.
+        runs[11].total_ms = Some(72_000);
+        runs[11].has_stash = true;
+        let series = rolling_median_series(&runs, ROLLING_WINDOW);
+        assert_eq!(series.len(), 12);
+        assert!((series.last().unwrap().1 - 24.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rolling_median_chart_renders_with_title_and_axes() {
+        let runs = sample_runs(86);
+        let backend = TestBackend::new(200, 8);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| draw_rolling_median(f, f.area(), &runs, Some(25.6)))
+            .unwrap();
+        let lines = buffer_lines(&terminal);
+        assert!(lines[0].contains("Rolling Median (10-run) — now "));
+        assert!(lines[lines.len() - 2].contains("#1"));
+        assert!(lines[lines.len() - 2].contains("#86"));
     }
 }
