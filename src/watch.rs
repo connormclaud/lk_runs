@@ -31,7 +31,7 @@ impl WatchState {
         }
     }
 
-    fn refresh(&mut self, live_log: &Path, character: &str) {
+    fn refresh(&mut self, live_log: &Path, character: Option<&str>) {
         let Ok(meta) = fs::metadata(live_log) else {
             return;
         };
@@ -56,7 +56,7 @@ impl WatchState {
     }
 }
 
-pub fn run(live_log: &Path, character: &str) -> Result<()> {
+pub fn run(live_log: &Path, character: Option<&str>) -> Result<()> {
     let mut state = WatchState::new();
     state.refresh(live_log, character);
 
@@ -70,29 +70,28 @@ fn event_loop(
     terminal: &mut ratatui::DefaultTerminal,
     state: &mut WatchState,
     live_log: &Path,
-    character: &str,
+    character: Option<&str>,
 ) -> Result<()> {
     loop {
         state.refresh(live_log, character);
         terminal.draw(|f| draw(f, state, live_log, character))?;
 
-        if event::poll(Duration::from_millis(250))? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind == KeyEventKind::Press {
-                    let quit = matches!(key.code, KeyCode::Char('q') | KeyCode::Esc)
-                        || (key.code == KeyCode::Char('c')
-                            && key.modifiers.contains(KeyModifiers::CONTROL));
-                    if quit {
-                        break;
-                    }
-                }
+        if event::poll(Duration::from_millis(250))?
+            && let Event::Key(key) = event::read()?
+            && key.kind == KeyEventKind::Press
+        {
+            let quit = matches!(key.code, KeyCode::Char('q') | KeyCode::Esc)
+                || (key.code == KeyCode::Char('c')
+                    && key.modifiers.contains(KeyModifiers::CONTROL));
+            if quit {
+                break;
             }
         }
     }
     Ok(())
 }
 
-fn draw(f: &mut Frame, state: &WatchState, live_log: &Path, character: &str) {
+fn draw(f: &mut Frame, state: &WatchState, live_log: &Path, character: Option<&str>) {
     let area = f.area();
     let show_trend = area.height >= 28;
     let constraints: Vec<Constraint> = if show_trend {
@@ -136,10 +135,11 @@ fn draw(f: &mut Frame, state: &WatchState, live_log: &Path, character: &str) {
         .session_start
         .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
         .unwrap_or_else(|| "waiting for runs...".to_string());
+    let char_label = character.unwrap_or("all chars");
     let footer = Paragraph::new(Line::from(vec![
         Span::styled(" lk_runs ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
         Span::styled(
-            format!("{} • {} • {}", character, sess_str, live_log.display()),
+            format!("{} • {} • {}", char_label, sess_str, live_log.display()),
             Style::default().fg(Color::DarkGray),
         ),
         Span::styled("   [q / Ctrl-C to quit]", Style::default().fg(Color::Gray)),

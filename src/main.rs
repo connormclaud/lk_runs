@@ -23,16 +23,16 @@ const CLUSTER_WINDOW_MS: i64 = 250;
     about = "Analyze D2R Lower Kurast run efficiency from blz-log.txt files"
 )]
 struct Args {
-    /// Character name (e.g. sork)
-    #[arg(long, default_value = "sork")]
-    char: String,
+    /// Character name filter (matches all characters if omitted)
+    #[arg(long, env = "D2R_CHAR")]
+    char: Option<String>,
 
     /// Directory containing archived blz-log-*.txt files
-    #[arg(long)]
+    #[arg(long, env = "D2R_LOG_ARCHIVE_DIR")]
     log_dir: Option<PathBuf>,
 
     /// Path to live D2R blz-log.txt
-    #[arg(long)]
+    #[arg(long, env = "D2R_LOG")]
     live_log: Option<PathBuf>,
 
     /// Minimum Save & Exit events per session
@@ -130,8 +130,17 @@ fn default_live_log_path() -> PathBuf {
 }
 
 fn default_archive_dir() -> PathBuf {
+    if let Some(xdg) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(xdg).join("lk_runs/logs");
+    }
     let home = env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    home.join("SynologyDrive/games/d2r-logs")
+    home.join(".local/share/lk_runs/logs")
+}
+
+fn parse_mount_name(line: &str) -> Option<&str> {
+    let rest = line.split_once("Mounting ")?.1;
+    let name = rest.split_once(" at ")?.0;
+    (!name.is_empty()).then_some(name)
 }
 
 fn parse_header_year(line: &str) -> Option<i32> {
@@ -164,13 +173,11 @@ fn parse_line_ts(line: &str, year: i32) -> Option<NaiveDateTime> {
 
 pub(crate) fn parse_blz_log_str(
     content: &str,
-    character: &str,
+    character: Option<&str>,
     fallback_year: i32,
 ) -> Option<LogSession> {
     let mut year = fallback_year;
     let mut session_start: Option<NaiveDateTime> = None;
-
-    let mount_char_lower = format!("mounting {character} at ").to_ascii_lowercase();
 
     let mut raw_events: Vec<RawEvent> = Vec::new();
     let mut prev_month: Option<u32> = None;
@@ -196,12 +203,13 @@ pub(crate) fn parse_blz_log_str(
         let Some(mut dt) = parse_line_ts(line, year) else {
             continue;
         };
-        if let Some(pm) = prev_month {
-            if pm == 12 && dt.month() == 1 {
-                year += 1;
-                if let Some(next_dt) = parse_line_ts(line, year) {
-                    dt = next_dt;
-                }
+        if let Some(pm) = prev_month
+            && pm == 12
+            && dt.month() == 1
+        {
+            year += 1;
+            if let Some(next_dt) = parse_line_ts(line, year) {
+                dt = next_dt;
             }
         }
         prev_month = Some(dt.month());
@@ -212,14 +220,13 @@ pub(crate) fn parse_blz_log_str(
         let ms = dt.and_utc().timestamp_millis();
         if is_mesh {
             raw_events.push(RawEvent::ZoneMesh(ms));
-        } else {
-            let lower = line.to_ascii_lowercase();
-            if lower.contains(&mount_char_lower) {
-                raw_events.push(RawEvent::SaveChar(dt, ms));
-            } else if line.contains("Mounting Settings at ") {
+        } else if let Some(name) = parse_mount_name(line) {
+            if name.eq_ignore_ascii_case("Settings") {
                 raw_events.push(RawEvent::SaveSettings(dt, ms));
-            } else if line.contains("Mounting ModernSharedStash") {
+            } else if name.to_ascii_lowercase().contains("sharedstash") {
                 raw_events.push(RawEvent::SaveSharedStash(dt, ms));
+            } else if character.is_none_or(|c| name.eq_ignore_ascii_case(c)) {
+                raw_events.push(RawEvent::SaveChar(dt, ms));
             }
         }
     }
@@ -347,7 +354,7 @@ pub(crate) fn parse_blz_log_str(
 fn load_log_sessions(
     archive_dir: &Path,
     live_log: &Path,
-    character: &str,
+    character: Option<&str>,
 ) -> Result<Vec<LogSession>> {
     let mut paths: Vec<PathBuf> = Vec::new();
 
@@ -357,12 +364,12 @@ fn load_log_sessions(
         {
             let entry = entry?;
             let path = entry.path();
-            if path.is_file() {
-                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if name.starts_with("blz-log") && name.ends_with(".txt") {
-                        paths.push(path);
-                    }
-                }
+            if path.is_file()
+                && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && name.starts_with("blz-log")
+                && name.ends_with(".txt")
+            {
+                paths.push(path);
             }
         }
     }
@@ -378,10 +385,10 @@ fn load_log_sessions(
         let Ok(content) = fs::read_to_string(&path) else {
             continue;
         };
-        if let Some(sess) = parse_blz_log_str(&content, character, fallback_year) {
-            if seen_starts.insert(sess.start_dt) {
-                sessions.push(sess);
-            }
+        if let Some(sess) = parse_blz_log_str(&content, character, fallback_year)
+            && seen_starts.insert(sess.start_dt)
+        {
+            sessions.push(sess);
         }
     }
 
@@ -635,13 +642,14 @@ fn rcell(text: impl Into<String>) -> Cell {
 fn main() -> Result<()> {
     let args = Args::parse();
     let live_log = args.live_log.unwrap_or_else(default_live_log_path);
+    let character = args.char.as_deref();
 
     if args.watch {
-        return watch::run(&live_log, &args.char);
+        return watch::run(&live_log, character);
     }
 
     let archive_dir = args.log_dir.unwrap_or_else(default_archive_dir);
-    let sessions = load_log_sessions(&archive_dir, &live_log, &args.char)?;
+    let sessions = load_log_sessions(&archive_dir, &live_log, character)?;
 
     let cutoff_dt = args.days.map(|d| (Local::now() - Duration::days(d)).naive_local());
 
@@ -649,30 +657,30 @@ fn main() -> Result<()> {
         .into_iter()
         .filter(|s| s.runs.len() >= args.min_runs)
         .filter(|s| {
-            if let Some(cut) = cutoff_dt {
-                if s.start_dt < cut {
-                    return false;
-                }
+            if let Some(cut) = cutoff_dt
+                && s.start_dt < cut
+            {
+                return false;
             }
             let date = s.start_dt.date();
-            if let Some(lo) = args.since {
-                if date < lo {
-                    return false;
-                }
+            if let Some(lo) = args.since
+                && date < lo
+            {
+                return false;
             }
-            if let Some(hi) = args.until {
-                if date > hi {
-                    return false;
-                }
+            if let Some(hi) = args.until
+                && date > hi
+            {
+                return false;
             }
             true
         })
         .collect();
 
-    if let Some(n) = args.last {
-        if filtered.len() > n {
-            filtered = filtered.split_off(filtered.len() - n);
-        }
+    if let Some(n) = args.last
+        && filtered.len() > n
+    {
+        filtered = filtered.split_off(filtered.len() - n);
     }
 
     if filtered.is_empty() {
@@ -721,10 +729,10 @@ fn main() -> Result<()> {
                     clean_total.push(sec);
                 }
             }
-            if let Some(ms) = r.load_ms {
-                if !r.is_menu_pause {
-                    all_clean_loads.push(ms as f64 / 1000.0);
-                }
+            if let Some(ms) = r.load_ms
+                && !r.is_menu_pause
+            {
+                all_clean_loads.push(ms as f64 / 1000.0);
             }
             if let Some(ms) = r.ingame_ms {
                 all_ingame.push(ms as f64 / 1000.0);
@@ -998,7 +1006,7 @@ mod tests {
 12/8 22:25:12.750  [SaveSystem/4] [<>:0]: Mounting sork at c:/path in mode 4
 12/8 22:25:12.780  [SaveSystem/4] [<>:0]: Mounting Settings at c:/path in mode 4
 ";
-        let sess = parse_blz_log_str(log, "sork", 2026).expect("session");
+        let sess = parse_blz_log_str(log, Some("sork"), 2026).expect("session");
         assert_eq!(sess.runs.len(), 3);
 
         let r2 = &sess.runs[1];
@@ -1041,11 +1049,30 @@ mod tests {
 12/8 22:24:35.000  [SaveSystem/4] [<>:0]: Mounting sork at c:/path in mode 4
 12/8 22:24:35.030  [SaveSystem/4] [<>:0]: Mounting Settings at c:/path in mode 4
 ";
-        let sess = parse_blz_log_str(log, "sork", 2026).expect("session");
+        let sess = parse_blz_log_str(log, Some("sork"), 2026).expect("session");
         assert_eq!(sess.runs.len(), 2);
         assert_eq!(sess.runs[1].load_ms, Some(6_000));
         assert_eq!(sess.runs[1].ingame_ms, Some(17_000));
         assert!(!sess.runs[1].has_stash);
+    }
+
+    #[test]
+    fn auto_detects_any_character_when_unfiltered() {
+        let log = "\
+12/8 22:24:12.000  [SaveSystem/4] [<>:0]: Mounting MySorc at c:/path in mode 4
+12/8 22:24:12.040  [SaveSystem/4] [<>:0]: Mounting Settings at c:/path in mode 4
+12/8 22:24:18.000  [SaveSystem/4] [<>:0]: Mounting MySorc at c:/path in mode 4
+12/8 22:24:30.000  [SaveSystem/4] [<>:0]: Mounting ModernSharedStashSoftCoreV2 at c:/path in mode 4
+12/8 22:24:35.000  [SaveSystem/4] [<>:0]: Mounting MySorc at c:/path in mode 4
+12/8 22:24:35.030  [SaveSystem/4] [<>:0]: Mounting Settings at c:/path in mode 4
+";
+        let sess = parse_blz_log_str(log, None, 2026).expect("session");
+        assert_eq!(sess.runs.len(), 2);
+        assert_eq!(sess.runs[1].total_ms, Some(23_000));
+        assert!(sess.runs[1].has_stash);
+
+        // Filtering for a different character excludes MySorc
+        assert!(parse_blz_log_str(log, Some("OtherChar"), 2026).is_none());
     }
 
     #[test]

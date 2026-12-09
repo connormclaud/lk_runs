@@ -2,7 +2,7 @@
 set -u
 
 LOG="${D2R_LOG:-$HOME/.local/share/Steam/steamapps/common/Diablo II Resurrected/blz-log.txt}"
-ARCHIVE_DIR="${D2R_LOG_ARCHIVE_DIR:-$HOME/SynologyDrive/games/d2r-logs}"
+ARCHIVE_DIR="${D2R_LOG_ARCHIVE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/lk_runs/logs}"
 
 if [ -s "$LOG" ]; then
     mkdir -p "$ARCHIVE_DIR"
