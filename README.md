@@ -2,6 +2,8 @@
 
 A CLI and live TUI dashboard for analyzing **Diablo II: Resurrected** offline farming run efficiency (built for Lower Kurast runs, works for any repetitive single-player Save & Exit loop) by passively parsing D2R's own `blz-log.txt` — no memory reading, overlays, or game mods required.
 
+![Live TUI dashboard (lk_runs --watch)](docs/watch-dashboard.jpg)
+
 ## Features
 
 - **Passive log parsing**: Reads D2R's `blz-log.txt` to detect Save & Exit cycles, split **Load** vs **In-Game** time, flag **shared stash** visits, and separate **menu pauses** (>10s) from clean load times.
@@ -37,6 +39,8 @@ Analyze the live `blz-log.txt` and any archived logs:
 ```bash
 lk_runs
 ```
+
+![Session summary output (lk_runs)](docs/session-summary.jpg)
 
 Common filters:
 
