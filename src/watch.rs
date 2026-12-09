@@ -237,6 +237,78 @@ fn draw_budget(f: &mut Frame, area: Rect, b: &TimeBudget) {
     f.render_widget(Paragraph::new(line), inner);
 }
 
+fn chart_bar_layout(count: usize, inner_w: u16) -> (u16, u16, usize) {
+    let w = inner_w as usize;
+    if w == 0 {
+        return (1, 0, 1);
+    }
+    for (bw, gap) in [(3u16, 1u16), (2, 1), (1, 1), (1, 0)] {
+        let step = (bw + gap) as usize;
+        let max_bars = ((w + gap as usize) / step).max(1);
+        if count <= max_bars {
+            return (bw, gap, max_bars);
+        }
+    }
+    (1, 0, w.max(1))
+}
+
+fn draw_sparse_x_axis(
+    f: &mut Frame,
+    area: Rect,
+    slice: &[(usize, &LogRun, f64)],
+    bar_width: u16,
+    bar_gap: u16,
+) {
+    if slice.is_empty() || area.width == 0 || area.height == 0 {
+        return;
+    }
+    let step = (bar_width + bar_gap) as usize;
+    let width = area.width as usize;
+    let mut row = vec![' '; width];
+
+    // Pick a clean run-number stride so tick labels have >= 6 cols between starts.
+    let min_run_stride = 6usize.div_ceil(step).max(1);
+    let nice_strides = [1, 2, 5, 10, 20, 25, 50, 100];
+    let stride = nice_strides
+        .iter()
+        .copied()
+        .find(|&s| s >= min_run_stride)
+        .unwrap_or(min_run_stride);
+
+    let mut placed_end = 0usize;
+    let last_idx = slice.len() - 1;
+    let last_label = format!("{}", slice[last_idx].0);
+    let last_start_x = (last_idx * step).min(width.saturating_sub(last_label.len()));
+
+    for (i, (num, _, _)) in slice.iter().enumerate() {
+        let is_tick = i == 0 || i == last_idx || num % stride == 0;
+        if !is_tick {
+            continue;
+        }
+        let label = format!("{num}");
+        let start_x = (i * step).min(width.saturating_sub(label.len()));
+        if start_x < placed_end + usize::from(placed_end > 0) {
+            continue;
+        }
+        // Don't let an intermediate tick crowd out the final run label.
+        if i != last_idx && start_x + label.len() + 1 > last_start_x {
+            continue;
+        }
+        for (j, ch) in label.chars().enumerate() {
+            if start_x + j < width {
+                row[start_x + j] = ch;
+            }
+        }
+        placed_end = start_x + label.len();
+    }
+
+    let line: String = row.into_iter().collect();
+    f.render_widget(
+        Paragraph::new(Span::styled(line, Style::default().fg(Color::DarkGray))),
+        area,
+    );
+}
+
 fn draw_chart(
     f: &mut Frame,
     area: Rect,
@@ -244,23 +316,54 @@ fn draw_chart(
     med_s: Option<f64>,
     best_s: Option<f64>,
 ) {
-    let title = match med_s {
-        Some(m) => format!(" Recent Runs (s) — median {m:.1}s "),
-        None => " Recent Runs (s) ".to_string(),
-    };
-
     let timed: Vec<(usize, &LogRun, f64)> = runs
         .iter()
         .enumerate()
         .filter_map(|(i, r)| r.total_ms.map(|ms| (i + 1, r, ms as f64 / 1000.0)))
         .collect();
 
-    let bar_width: u16 = 3;
-    let bar_gap: u16 = 1;
-    let max_bars = ((area.width.saturating_sub(2)) / (bar_width + bar_gap)).max(1) as usize;
+    let inner_w = area.width.saturating_sub(2);
+    let (bar_width, bar_gap, max_bars) = chart_bar_layout(timed.len(), inner_w);
     let start = timed.len().saturating_sub(max_bars);
+    let visible = &timed[start..];
 
-    let bars: Vec<Bar> = timed[start..]
+    let title = match (start > 0, visible.first(), visible.last(), med_s) {
+        (true, Some((first, _, _)), Some((last, _, _)), Some(m)) => {
+            format!(" Session Runs #{first}–#{last} (s) — median {m:.1}s ")
+        }
+        (true, Some((first, _, _)), Some((last, _, _)), None) => {
+            format!(" Session Runs #{first}–#{last} (s) ")
+        }
+        (_, _, _, Some(m)) => format!(" Session Runs (s) — median {m:.1}s "),
+        _ => " Session Runs (s) ".to_string(),
+    };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(Span::styled(title, Style::default().fg(Color::Gray)));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let max_num = visible.last().map(|(n, _, _)| *n).unwrap_or(0);
+    let max_num_digits = max_num.max(1).ilog10() as usize + 1;
+    let use_per_bar_labels = bar_width >= 2 && max_num_digits <= bar_width as usize;
+    let show_values = bar_width >= 2;
+
+    let (chart_area, axis_area) = if !use_per_bar_labels && inner.height >= 3 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(2), Constraint::Length(1)])
+            .split(inner);
+        (chunks[0], Some(chunks[1]))
+    } else {
+        (inner, None)
+    };
+
+    let bars: Vec<Bar> = visible
         .iter()
         .map(|(num, r, sec)| {
             let is_pb = best_s.is_some_and(|b| (*sec - b).abs() < 0.05);
@@ -275,26 +378,119 @@ fn draw_chart(
             } else {
                 Color::Cyan
             };
-            Bar::default()
+
+            let mut bar = Bar::default()
                 .value((sec * 10.0).round() as u64)
-                .label(Line::from(format!("{num}")))
-                .text_value(format!("{:.0}", sec))
-                .style(Style::default().fg(color))
+                .style(Style::default().fg(color));
+
+            if show_values {
+                let txt = format!("{:.0}", sec);
+                if txt.len() <= bar_width as usize {
+                    bar = bar.text_value(txt);
+                } else {
+                    bar = bar.text_value("");
+                }
+            } else {
+                bar = bar.text_value("");
+            }
+
+            if use_per_bar_labels {
+                bar = bar.label(Line::from(format!("{num}")));
+            }
+            bar
         })
         .collect();
 
     let chart = BarChart::default()
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(Span::styled(title, Style::default().fg(Color::Gray))),
-        )
         .data(BarGroup::default().bars(&bars))
         .bar_width(bar_width)
         .bar_gap(bar_gap)
         .value_style(Style::default().fg(Color::White).add_modifier(Modifier::BOLD));
 
-    f.render_widget(chart, area);
+    f.render_widget(chart, chart_area);
+
+    if let Some(axis) = axis_area {
+        draw_sparse_x_axis(f, axis, visible, bar_width, bar_gap);
+    }
+}
+
+const MIN_TABLE_PANE_W: u16 = 56;
+const PANE_GAP_W: u16 = 3;
+
+fn build_run_row<'a>(
+    idx: usize,
+    r: &'a LogRun,
+    med_s: Option<f64>,
+    best_s: Option<f64>,
+) -> Row<'a> {
+    let tot = r
+        .total_ms
+        .map(|v| format!("{:5.1}s", v as f64 / 1000.0))
+        .unwrap_or_else(|| "    -".into());
+    let (delta_str, delta_col) = match (r.total_ms, med_s) {
+        (Some(ms), Some(m)) => {
+            let d = ms as f64 / 1000.0 - m;
+            let c = if d <= -0.5 {
+                Color::Green
+            } else if d >= 1.0 {
+                Color::Yellow
+            } else {
+                Color::DarkGray
+            };
+            (format!("{d:+5.1}s"), c)
+        }
+        _ => ("    -".into(), Color::DarkGray),
+    };
+    let load = r
+        .load_ms
+        .map(|v| format!("{:5.1}s", v as f64 / 1000.0))
+        .unwrap_or_else(|| "    -".into());
+    let ig = r
+        .ingame_ms
+        .map(|v| format!("{:5.1}s", v as f64 / 1000.0))
+        .unwrap_or_else(|| "    -".into());
+
+    let is_pb = match (r.total_ms, best_s) {
+        (Some(ms), Some(b)) => (ms as f64 / 1000.0 - b).abs() < 0.05,
+        _ => false,
+    };
+    let mut tags = Vec::new();
+    if is_pb {
+        tags.push("★PB");
+    }
+    if r.has_stash {
+        tags.push("stash");
+    }
+    if r.is_menu_pause {
+        tags.push("pause");
+    }
+    let tag_str = tags.join(" ");
+    let tag_col = if is_pb {
+        Color::LightGreen
+    } else if r.has_stash {
+        Color::Magenta
+    } else if r.is_menu_pause {
+        Color::Yellow
+    } else {
+        Color::DarkGray
+    };
+
+    let load_col = if r.is_menu_pause {
+        Color::Yellow
+    } else {
+        Color::Cyan
+    };
+
+    Row::new(vec![
+        Cell::from(format!("#{}", idx + 1)).style(Style::default().fg(Color::DarkGray)),
+        Cell::from(r.exit_dt.format("%H:%M:%S").to_string())
+            .style(Style::default().fg(Color::Gray)),
+        Cell::from(tot).style(Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+        Cell::from(delta_str).style(Style::default().fg(delta_col)),
+        Cell::from(load).style(Style::default().fg(load_col)),
+        Cell::from(ig),
+        Cell::from(tag_str).style(Style::default().fg(tag_col)),
+    ])
 }
 
 fn draw_runs_table(
@@ -304,105 +500,170 @@ fn draw_runs_table(
     med_s: Option<f64>,
     best_s: Option<f64>,
 ) {
-    let max_rows = area.height.saturating_sub(3) as usize;
-    let rows: Vec<Row> = runs
-        .iter()
-        .enumerate()
-        .rev()
-        .take(max_rows)
-        .map(|(idx, r)| {
-            let tot = r
-                .total_ms
-                .map(|v| format!("{:5.1}s", v as f64 / 1000.0))
-                .unwrap_or_else(|| "    -".into());
-            let (delta_str, delta_col) = match (r.total_ms, med_s) {
-                (Some(ms), Some(m)) => {
-                    let d = ms as f64 / 1000.0 - m;
-                    let c = if d <= -0.5 {
-                        Color::Green
-                    } else if d >= 1.0 {
-                        Color::Yellow
-                    } else {
-                        Color::DarkGray
-                    };
-                    (format!("{d:+5.1}s"), c)
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(Span::styled(" Latest Runs (newest first) ", Style::default().fg(Color::Gray)));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    if inner.height < 2 || inner.width < 10 {
+        return;
+    }
+
+    let rows_per_col = (inner.height - 1) as usize;
+    let max_cols = ((inner.width + PANE_GAP_W) / (MIN_TABLE_PANE_W + PANE_GAP_W)).max(1) as usize;
+    let needed_cols = if runs.is_empty() {
+        1
+    } else {
+        runs.len().div_ceil(rows_per_col)
+    };
+    let num_cols = needed_cols.clamp(1, max_cols);
+
+    let mut constraints = Vec::with_capacity(num_cols * 2 - 1);
+    for c in 0..num_cols {
+        if c > 0 {
+            constraints.push(Constraint::Length(PANE_GAP_W));
+        }
+        constraints.push(Constraint::Fill(1));
+    }
+    let chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints(constraints)
+        .split(inner);
+
+    for c in 0..num_cols {
+        if c > 0 {
+            let sep_area = chunks[c * 2 - 1];
+            let sep_lines: Vec<Line> = (0..sep_area.height)
+                .map(|_| Line::from(Span::styled(" │ ", Style::default().fg(Color::DarkGray))))
+                .collect();
+            f.render_widget(Paragraph::new(sep_lines), sep_area);
+        }
+
+        let pane_area = chunks[c * 2];
+        let rows: Vec<Row> = runs
+            .iter()
+            .enumerate()
+            .rev()
+            .skip(c * rows_per_col)
+            .take(rows_per_col)
+            .map(|(idx, r)| build_run_row(idx, r, med_s, best_s))
+            .collect();
+
+        let header = Row::new(vec!["#", "Time", "Total", "Δ Med", "Load", "InGame", "Tags"])
+            .style(Style::default().fg(Color::Gray).add_modifier(Modifier::BOLD));
+
+        let table = Table::new(
+            rows,
+            [
+                Constraint::Length(5),
+                Constraint::Length(8),
+                Constraint::Length(6),
+                Constraint::Length(6),
+                Constraint::Length(6),
+                Constraint::Length(6),
+                Constraint::Min(10),
+            ],
+        )
+        .header(header);
+
+        f.render_widget(table, pane_area);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::NaiveDate;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    fn sample_runs(n: usize) -> Vec<LogRun> {
+        let base = NaiveDate::from_ymd_opt(2026, 4, 1)
+            .unwrap()
+            .and_hms_opt(8, 0, 0)
+            .unwrap();
+        (0..n)
+            .map(|i| {
+                let total_ms = if i == n - 1 {
+                    57_700
+                } else {
+                    21_000 + ((i * 1_700) % 9_000) as i64
+                };
+                LogRun {
+                    exit_dt: base + chrono::Duration::seconds((i as i64) * 25),
+                    total_ms: Some(total_ms),
+                    load_ms: Some(5_000),
+                    ingame_ms: Some(total_ms - 5_000),
+                    has_stash: i == n - 1,
+                    is_menu_pause: false,
                 }
-                _ => ("    -".into(), Color::DarkGray),
-            };
-            let load = r
-                .load_ms
-                .map(|v| format!("{:5.1}s", v as f64 / 1000.0))
-                .unwrap_or_else(|| "    -".into());
-            let ig = r
-                .ingame_ms
-                .map(|v| format!("{:5.1}s", v as f64 / 1000.0))
-                .unwrap_or_else(|| "    -".into());
+            })
+            .collect()
+    }
 
-            let is_pb = match (r.total_ms, best_s) {
-                (Some(ms), Some(b)) => (ms as f64 / 1000.0 - b).abs() < 0.05,
-                _ => false,
-            };
-            let mut tags = Vec::new();
-            if is_pb {
-                tags.push("★PB");
-            }
-            if r.has_stash {
-                tags.push("stash");
-            }
-            if r.is_menu_pause {
-                tags.push("pause");
-            }
-            let tag_str = tags.join(" ");
-            let tag_col = if is_pb {
-                Color::LightGreen
-            } else if r.has_stash {
-                Color::Magenta
-            } else if r.is_menu_pause {
-                Color::Yellow
-            } else {
-                Color::DarkGray
-            };
+    fn buffer_lines(terminal: &Terminal<TestBackend>) -> Vec<String> {
+        let buf = terminal.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect()
+    }
 
-            let load_col = if r.is_menu_pause {
-                Color::Yellow
-            } else {
-                Color::Cyan
-            };
+    #[test]
+    fn chart_layout_shrinks_to_fit_session() {
+        assert_eq!(chart_bar_layout(30, 198), (3, 1, 49));
+        assert_eq!(chart_bar_layout(60, 198), (2, 1, 66));
+        assert_eq!(chart_bar_layout(86, 198), (1, 1, 99));
+        assert_eq!(chart_bar_layout(150, 198), (1, 0, 198));
+        assert_eq!(chart_bar_layout(250, 198), (1, 0, 198));
+    }
 
-            Row::new(vec![
-                Cell::from(format!("#{}", idx + 1)).style(Style::default().fg(Color::DarkGray)),
-                Cell::from(r.exit_dt.format("%H:%M:%S").to_string())
-                    .style(Style::default().fg(Color::Gray)),
-                Cell::from(tot).style(Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-                Cell::from(delta_str).style(Style::default().fg(delta_col)),
-                Cell::from(load).style(Style::default().fg(load_col)),
-                Cell::from(ig),
-                Cell::from(tag_str).style(Style::default().fg(tag_col)),
-            ])
-        })
-        .collect();
+    #[test]
+    fn chart_renders_whole_86_run_session() {
+        let runs = sample_runs(86);
+        let backend = TestBackend::new(200, 14);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| draw_chart(f, f.area(), &runs, Some(25.6), Some(21.0)))
+            .unwrap();
+        let lines = buffer_lines(&terminal);
+        assert!(lines[0].contains("Session Runs (s) — median 25.6s"));
+        let axis_line = &lines[lines.len() - 2];
+        assert!(axis_line.contains("1 "));
+        assert!(axis_line.contains("86"));
+    }
 
-    let header = Row::new(vec!["#", "Time", "Total", "Δ Med", "Load", "InGame", "Tags"])
-        .style(Style::default().fg(Color::Gray).add_modifier(Modifier::BOLD));
+    #[test]
+    fn runs_table_uses_multicolumn_when_wide() {
+        let runs = sample_runs(86);
+        let backend = TestBackend::new(200, 15);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| draw_runs_table(f, f.area(), &runs, Some(25.6), Some(21.0)))
+            .unwrap();
+        let lines = buffer_lines(&terminal);
+        // Header row should contain 3 panes separated by │
+        assert_eq!(lines[1].matches("InGame").count(), 3);
+        // First data row: #86 in col 1, #74 in col 2, #62 in col 3 (12 rows per col)
+        assert!(lines[2].contains("#86"));
+        assert!(lines[2].contains("#74"));
+        assert!(lines[2].contains("#62"));
+    }
 
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Length(5),
-            Constraint::Length(9),
-            Constraint::Length(7),
-            Constraint::Length(7),
-            Constraint::Length(7),
-            Constraint::Length(7),
-            Constraint::Min(10),
-        ],
-    )
-    .header(header)
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(Span::styled(" Latest Runs (newest first) ", Style::default().fg(Color::Gray))),
-    );
-
-    f.render_widget(table, area);
+    #[test]
+    fn runs_table_stays_single_column_when_narrow() {
+        let runs = sample_runs(86);
+        let backend = TestBackend::new(80, 15);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| draw_runs_table(f, f.area(), &runs, Some(25.6), Some(21.0)))
+            .unwrap();
+        let lines = buffer_lines(&terminal);
+        assert_eq!(lines[1].matches("InGame").count(), 1);
+        assert!(lines[2].contains("#86"));
+        assert!(!lines[2].contains("#74"));
+    }
 }
