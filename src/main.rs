@@ -801,28 +801,18 @@ fn format_budget_bar(b: &TimeBudget, afk_count: usize, width: usize) -> String {
 }
 
 pub(crate) fn format_duration(total_s: i64) -> String {
-    let mut rem = total_s.max(0);
-    let d = rem / 86_400;
-    rem %= 86_400;
-    let h = rem / 3_600;
-    rem %= 3_600;
-    let m = rem / 60;
-    let s = rem % 60;
-
-    let mut out = String::new();
-    if d > 0 {
-        out.push_str(&format!("{d}d"));
+    let rem = total_s.max(0);
+    if rem < 60 {
+        return format!("{rem}s");
     }
+    let total_m = (rem + 30) / 60;
+    let h = total_m / 60;
+    let m = total_m % 60;
     if h > 0 {
-        out.push_str(&format!("{h}h"));
+        format!("{h}h {m:02}m")
+    } else {
+        format!("{m}m")
     }
-    if m > 0 {
-        out.push_str(&format!("{m}m"));
-    }
-    if s > 0 || out.is_empty() {
-        out.push_str(&format!("{s}s"));
-    }
-    out
 }
 
 pub(crate) fn format_compact_ms(ms: Option<i64>) -> String {
@@ -832,7 +822,8 @@ pub(crate) fn format_compact_ms(ms: Option<i64>) -> String {
             format!("{:>6}", format!("{}h{:02}m", total_m / 60, total_m % 60))
         }
         Some(v) if v >= 100_000 => {
-            format!("{:>6}", format_duration((v as f64 / 1000.0).round() as i64))
+            let total_s = (v as f64 / 1000.0).round() as i64;
+            format!("{:>6}", format!("{}m{:02}s", total_s / 60, total_s % 60))
         }
         Some(v) => format!("{:5.1}s", v as f64 / 1000.0),
         None => "    -".to_string(),
@@ -1338,6 +1329,9 @@ mod tests {
         assert_eq!(percentile(&v, 0.25), 20.0);
         assert_eq!(percentile(&v, 0.75), 40.0);
         assert_eq!(format_duration(0), "0s");
-        assert_eq!(format_duration(32_232), "8h57m12s");
+        assert_eq!(format_duration(46), "46s");
+        assert_eq!(format_duration(483), "8m");
+        assert_eq!(format_duration(7_226), "2h 00m");
+        assert_eq!(format_duration(32_232), "8h 57m");
     }
 }
