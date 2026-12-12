@@ -1,0 +1,663 @@
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::Result;
+use chrono::NaiveDate;
+use ratatui::{
+    Frame,
+    crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+    layout::{Alignment, Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span, Text},
+    widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState},
+};
+
+use crate::{
+    AggregateSummary, DIST_BUCKETS, LogSession, SessionStats, bar, compute_drift, compute_stats,
+    format_drift_plain, format_duration, mean, percentile, sparkline,
+    watch::{self, WatchState},
+};
+
+enum ViewMode {
+    List,
+    Watch {
+        idx: usize,
+        live: Option<WatchState>,
+    },
+}
+
+struct BrowserApp {
+    sessions: Vec<LogSession>,
+    stats: Vec<SessionStats>,
+    summary: AggregateSummary,
+    table_state: TableState,
+    mode: ViewMode,
+}
+
+impl BrowserApp {
+    fn new(sessions: Vec<LogSession>) -> Self {
+        let stats: Vec<SessionStats> = sessions.iter().map(|s| compute_stats(&s.runs)).collect();
+        let summary = AggregateSummary::from_sessions(&sessions, &stats);
+        let mut table_state = TableState::default();
+        if !sessions.is_empty() {
+            table_state.select(Some(sessions.len() - 1));
+        }
+        Self {
+            sessions,
+            stats,
+            summary,
+            table_state,
+            mode: ViewMode::List,
+        }
+    }
+
+    fn select_delta(&mut self, delta: isize) {
+        if self.sessions.is_empty() {
+            return;
+        }
+        let last = self.sessions.len() - 1;
+        let cur = self.table_state.selected().unwrap_or(last) as isize;
+        let next = (cur + delta).clamp(0, last as isize) as usize;
+        self.table_state.select(Some(next));
+    }
+
+    fn select_first(&mut self) {
+        if !self.sessions.is_empty() {
+            self.table_state.select(Some(0));
+        }
+    }
+
+    fn select_last(&mut self) {
+        if !self.sessions.is_empty() {
+            self.table_state.select(Some(self.sessions.len() - 1));
+        }
+    }
+
+    fn enter_selected(&mut self, live_log: &Path, character: Option<&str>) {
+        let Some(idx) = self.table_state.selected() else {
+            return;
+        };
+        if idx >= self.sessions.len() {
+            return;
+        }
+        let live = if self.sessions[idx].is_live {
+            let mut ws = WatchState::new();
+            ws.refresh(live_log, character);
+            Some(ws)
+        } else {
+            None
+        };
+        self.mode = ViewMode::Watch { idx, live };
+    }
+
+    fn return_to_list(&mut self) {
+        if let ViewMode::Watch { idx, live: Some(ws) } = &self.mode
+            && !ws.runs.is_empty()
+            && *idx < self.sessions.len()
+        {
+            self.sessions[*idx].runs = ws.runs.clone();
+            if let Some(start) = ws.session_start {
+                self.sessions[*idx].start_dt = start;
+            }
+            if let Some(last) = ws.runs.last() {
+                self.sessions[*idx].end_dt = last.exit_dt;
+            }
+            self.stats[*idx] = compute_stats(&self.sessions[*idx].runs);
+            self.summary = AggregateSummary::from_sessions(&self.sessions, &self.stats);
+        }
+        self.mode = ViewMode::List;
+    }
+}
+
+pub fn run(sessions: Vec<LogSession>, live_log: &Path, character: Option<&str>) -> Result<()> {
+    let mut app = BrowserApp::new(sessions);
+    let mut terminal = ratatui::init();
+    let res = event_loop(&mut terminal, &mut app, live_log, character);
+    ratatui::restore();
+    res
+}
+
+fn event_loop(
+    terminal: &mut ratatui::DefaultTerminal,
+    app: &mut BrowserApp,
+    live_log: &Path,
+    character: Option<&str>,
+) -> Result<()> {
+    loop {
+        if let ViewMode::Watch { live: Some(ws), .. } = &mut app.mode {
+            ws.refresh(live_log, character);
+        }
+
+        terminal.draw(|f| draw(f, app, live_log, character))?;
+
+        if event::poll(Duration::from_millis(250))?
+            && let Event::Key(key) = event::read()?
+            && key.kind == KeyEventKind::Press
+        {
+            let ctrl_c =
+                key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
+            if ctrl_c {
+                break;
+            }
+
+            match app.mode {
+                ViewMode::List => match key.code {
+                    KeyCode::Char('q') | KeyCode::Esc => break,
+                    KeyCode::Up | KeyCode::Char('k') => app.select_delta(-1),
+                    KeyCode::Down | KeyCode::Char('j') => app.select_delta(1),
+                    KeyCode::PageUp => app.select_delta(-10),
+                    KeyCode::PageDown => app.select_delta(10),
+                    KeyCode::Home | KeyCode::Char('g') => app.select_first(),
+                    KeyCode::End | KeyCode::Char('G') => app.select_last(),
+                    KeyCode::Enter => app.enter_selected(live_log, character),
+                    _ => {}
+                },
+                ViewMode::Watch { .. } => match key.code {
+                    KeyCode::Esc | KeyCode::Backspace => app.return_to_list(),
+                    KeyCode::Char('q') => break,
+                    _ => {}
+                },
+            }
+        }
+    }
+    Ok(())
+}
+
+fn draw(f: &mut Frame, app: &mut BrowserApp, live_log: &Path, character: Option<&str>) {
+    match &app.mode {
+        ViewMode::Watch { idx, live } => {
+            if let Some(ws) = live {
+                watch::draw_session(f, ws.session_start, &ws.runs, live_log, character, true);
+            } else {
+                let sess = &app.sessions[*idx];
+                watch::draw_session(
+                    f,
+                    Some(sess.start_dt),
+                    &sess.runs,
+                    &sess.source,
+                    character,
+                    true,
+                );
+            }
+        }
+        ViewMode::List => draw_list(f, app, character),
+    }
+}
+
+fn rcell(text: impl Into<String>) -> Cell<'static> {
+    Cell::from(Text::from(text.into()).alignment(Alignment::Right))
+}
+
+fn draw_list(f: &mut Frame, app: &mut BrowserApp, character: Option<&str>) {
+    let area = f.area();
+    let show_summary = area.height >= 16;
+    let summary_h = if area.height >= 24 { 10 } else { 8 };
+
+    let constraints = if show_summary {
+        vec![
+            Constraint::Min(6),            // Sessions table
+            Constraint::Length(3),         // Time budget bar
+            Constraint::Length(summary_h), // Summary + Distribution
+            Constraint::Length(1),         // Footer
+        ]
+    } else {
+        vec![
+            Constraint::Min(5),    // Sessions table
+            Constraint::Length(3), // Time budget bar
+            Constraint::Length(1), // Footer
+        ]
+    };
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(constraints)
+        .split(area);
+
+    draw_sessions_table(f, chunks[0], &app.sessions, &app.stats, &mut app.table_state);
+    watch::draw_budget(f, chunks[1], &app.summary.budget);
+
+    let footer_idx = if show_summary {
+        draw_summary(f, chunks[2], &app.summary);
+        3
+    } else {
+        2
+    };
+
+    let char_label = character.unwrap_or("all chars");
+    let footer = Paragraph::new(Line::from(vec![
+        Span::styled(
+            " lk_runs ",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("{} • {} sessions", char_label, app.sessions.len()),
+            Style::default().fg(Color::DarkGray),
+        ),
+        Span::styled(
+            "   [↑/↓ or j/k select • Enter inspect • q / Esc quit]",
+            Style::default().fg(Color::Gray),
+        ),
+    ]));
+    f.render_widget(footer, chunks[footer_idx]);
+}
+
+fn draw_sessions_table(
+    f: &mut Frame,
+    area: Rect,
+    sessions: &[LogSession],
+    stats: &[SessionStats],
+    table_state: &mut TableState,
+) {
+    let header = Row::new(vec![
+        Cell::from("Start"),
+        rcell("Dur"),
+        rcell("Runs"),
+        rcell("Best"),
+        rcell("Med"),
+        rcell("p25-p75"),
+        rcell("Load(p10)"),
+        rcell("InGame"),
+        rcell("Run/h"),
+        rcell("Wall/h"),
+        rcell("AFK%"),
+        rcell("Drift"),
+    ])
+    .style(Style::default().fg(Color::Gray).add_modifier(Modifier::BOLD));
+
+    let mut prev_date: Option<NaiveDate> = None;
+    let rows: Vec<Row> = sessions
+        .iter()
+        .zip(stats.iter())
+        .map(|(s, st)| {
+            let date = s.start_dt.date();
+            let start_str = if prev_date == Some(date) {
+                format!("           {}", s.start_dt.format("%H:%M"))
+            } else {
+                prev_date = Some(date);
+                s.start_dt.format("%Y-%m-%d %H:%M").to_string()
+            };
+            let start_cell = if s.is_live {
+                Cell::from(format!("{start_str} ●")).style(Style::default().fg(Color::Cyan))
+            } else {
+                Cell::from(start_str)
+            };
+
+            let dur_str = format_duration(st.active_s.round() as i64);
+
+            let best_cell = match st.best_s {
+                Some(v) => rcell(format!("{v:.1}s")).style(Style::default().fg(Color::Green)),
+                None => rcell("-").style(Style::default().fg(Color::DarkGray)),
+            };
+            let med_cell = match st.med_s {
+                Some(v) => rcell(format!("{v:.1}s"))
+                    .style(Style::default().add_modifier(Modifier::BOLD)),
+                None => rcell("-").style(Style::default().fg(Color::DarkGray)),
+            };
+            let iqr_cell = match (st.p25_s, st.p75_s) {
+                (Some(a), Some(b)) => rcell(format!("{a:.1}-{b:.1}")),
+                _ => rcell("-").style(Style::default().fg(Color::DarkGray)),
+            };
+            let load_cell = match (st.load_med_s, st.load_p10_s) {
+                (Some(m), Some(p)) => {
+                    rcell(format!("{m:.1}({p:.1})")).style(Style::default().fg(Color::Cyan))
+                }
+                _ => rcell("-").style(Style::default().fg(Color::DarkGray)),
+            };
+            let ig_cell = match st.ingame_med_s {
+                Some(v) => rcell(format!("{v:.1}s")),
+                None => rcell("-").style(Style::default().fg(Color::DarkGray)),
+            };
+            let rph_cell = if st.rph > 0.0 {
+                rcell(format!("{:.1}", st.rph))
+            } else {
+                rcell("-").style(Style::default().fg(Color::DarkGray))
+            };
+            let wall_rph_cell = if st.wall_rph > 0.0 {
+                rcell(format!("{:.1}", st.wall_rph)).style(Style::default().fg(Color::DarkGray))
+            } else {
+                rcell("-").style(Style::default().fg(Color::DarkGray))
+            };
+            let afk_cell = match st.afk_pct {
+                Some(p) if p <= 10.0 => {
+                    rcell(format!("{p:.0}%")).style(Style::default().fg(Color::Green))
+                }
+                Some(p) if p > 25.0 => {
+                    rcell(format!("{p:.0}%")).style(Style::default().fg(Color::Yellow))
+                }
+                Some(p) => rcell(format!("{p:.0}%")),
+                None => rcell("-").style(Style::default().fg(Color::DarkGray)),
+            };
+            let drift_cell = match st.drift_s {
+                Some(d) if d <= -0.3 => rcell(format_drift_plain(Some(d)))
+                    .style(Style::default().fg(Color::Green)),
+                Some(d) if d >= 0.5 => rcell(format_drift_plain(Some(d)))
+                    .style(Style::default().fg(Color::Yellow)),
+                Some(d) => rcell(format_drift_plain(Some(d)))
+                    .style(Style::default().fg(Color::DarkGray)),
+                None => rcell("-").style(Style::default().fg(Color::DarkGray)),
+            };
+
+            Row::new(vec![
+                start_cell,
+                rcell(dur_str),
+                rcell(s.runs.len().to_string()),
+                best_cell,
+                med_cell,
+                iqr_cell,
+                load_cell,
+                ig_cell,
+                rph_cell,
+                wall_rph_cell,
+                afk_cell,
+                drift_cell,
+            ])
+        })
+        .collect();
+
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(18),
+            Constraint::Length(9),
+            Constraint::Length(5),
+            Constraint::Length(6),
+            Constraint::Length(6),
+            Constraint::Length(10),
+            Constraint::Length(10),
+            Constraint::Length(7),
+            Constraint::Length(6),
+            Constraint::Length(6),
+            Constraint::Length(5),
+            Constraint::Min(6),
+        ],
+    )
+    .header(header)
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(Span::styled(" Sessions ", Style::default().fg(Color::Gray))),
+    )
+    .row_highlight_style(
+        Style::default()
+            .bg(Color::Indexed(236))
+            .add_modifier(Modifier::BOLD),
+    )
+    .highlight_symbol("▸ ");
+
+    f.render_stateful_widget(table, area, table_state);
+}
+
+fn draw_summary(f: &mut Frame, area: Rect, s: &AggregateSummary) {
+    let show_dist = area.width >= 104 && s.clean_total_s > 0.0;
+    let (left_area, right_area) = if show_dist {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
+            .split(area);
+        (cols[0], Some(cols[1]))
+    } else {
+        (area, None)
+    };
+
+    let mut lines: Vec<Line> = Vec::new();
+    let wall_pct = if s.wall_s > 0.0 && s.budget.total_s > 0.0 {
+        format!(
+            ", {:.0}% AFK of {} wall",
+            (100.0 * s.budget.afk_s / s.budget.total_s).clamp(0.0, 100.0),
+            format_duration(s.wall_s.round() as i64)
+        )
+    } else {
+        String::new()
+    };
+    let afk_note = if s.total_afk_count > 0 {
+        format!(", {} afk", s.total_afk_count)
+    } else {
+        String::new()
+    };
+    lines.push(Line::from(Span::styled(
+        format!(
+            "{} active / {} total ({} sess, {}{}{})",
+            s.active_cycles,
+            s.total_cycles,
+            s.sessions,
+            format_duration(s.active_s.round() as i64),
+            wall_pct,
+            afk_note
+        ),
+        Style::default().add_modifier(Modifier::BOLD),
+    )));
+
+    if !s.all_total.is_empty() {
+        lines.push(Line::from(vec![
+            Span::styled("Overall  ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw("best="),
+            Span::styled(
+                format!("{:.1}s", s.all_total[0]),
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  med="),
+            Span::styled(
+                format!("{:.1}s", percentile(&s.all_total, 0.50)),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(format!(
+                "  mean={:.1}s  p25-p75={:.1}-{:.1}s",
+                mean(&s.all_total),
+                percentile(&s.all_total, 0.25),
+                percentile(&s.all_total, 0.75)
+            )),
+        ]));
+
+        let active_pace = s.all_total.len() as f64 / (s.clean_total_s / 3600.0);
+        let drift = compute_drift(&s.all_chrono_totals);
+        let drift_col = match drift {
+            Some(d) if d <= -0.3 => Color::Green,
+            Some(d) if d >= 0.5 => Color::Yellow,
+            _ => Color::DarkGray,
+        };
+        let mut pace_spans = vec![
+            Span::styled("Pace     ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!("{active_pace:.1}/hr"),
+                Style::default().fg(Color::Cyan),
+            ),
+        ];
+        if s.wall_s > 0.0 && s.total_cycles > 0 {
+            let wall_pace = s.total_cycles as f64 / (s.wall_s / 3600.0);
+            pace_spans.push(Span::styled(
+                format!(" ({wall_pace:.1}w)"),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        pace_spans.push(Span::raw("  drift="));
+        pace_spans.push(Span::styled(
+            format_drift_plain(drift),
+            Style::default().fg(drift_col),
+        ));
+        pace_spans.push(Span::raw("  "));
+        pace_spans.push(Span::styled(
+            sparkline(&s.all_chrono_totals, 20),
+            Style::default().fg(Color::Blue),
+        ));
+        lines.push(Line::from(pace_spans));
+    }
+
+    if !s.all_clean_loads.is_empty() {
+        lines.push(Line::from(vec![
+            Span::styled("Load     ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw("p10="),
+            Span::styled(
+                format!("{:.1}s", percentile(&s.all_clean_loads, 0.10)),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  med="),
+            Span::styled(
+                format!("{:.1}s", percentile(&s.all_clean_loads, 0.50)),
+                Style::default().fg(Color::Cyan),
+            ),
+            Span::raw(format!("  min={:.1}s", s.all_clean_loads[0])),
+        ]));
+    }
+
+    if !s.all_ingame.is_empty() {
+        lines.push(Line::from(vec![
+            Span::styled("In-Game  ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(format!(
+                "min={:.1}s  p25={:.1}s  med={:.1}s  p75={:.1}s",
+                s.all_ingame[0],
+                percentile(&s.all_ingame, 0.25),
+                percentile(&s.all_ingame, 0.50),
+                percentile(&s.all_ingame, 0.75)
+            )),
+        ]));
+    }
+
+    if !s.clean_total.is_empty() && !s.stash_total.is_empty() {
+        lines.push(Line::from(vec![
+            Span::styled("Stash    ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(format!(
+                "clean={} (med {:.1}s)  stash=",
+                s.clean_total.len(),
+                percentile(&s.clean_total, 0.50)
+            )),
+            Span::styled(
+                s.stash_total.len().to_string(),
+                Style::default().fg(Color::Magenta),
+            ),
+            Span::raw(format!(" (med {:.1}s)", percentile(&s.stash_total, 0.50))),
+        ]));
+    }
+
+    let summary_widget = Paragraph::new(lines).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(Span::styled(" Summary ", Style::default().fg(Color::Gray))),
+    );
+    f.render_widget(summary_widget, left_area);
+
+    if let Some(dist_area) = right_area {
+        let bar_w = dist_area.width.saturating_sub(24).clamp(6, 20) as usize;
+        let dist_lines: Vec<Line> = DIST_BUCKETS
+            .iter()
+            .filter_map(|&(lo, hi, label)| {
+                let cnt = s.all_total.iter().filter(|&&d| d >= lo && d < hi).count();
+                if cnt == 0 {
+                    return None;
+                }
+                let pct = 100.0 * cnt as f64 / s.all_total.len() as f64;
+                Some(Line::from(vec![
+                    Span::styled(label, Style::default().fg(Color::Gray)),
+                    Span::raw(" "),
+                    Span::styled(bar(pct, bar_w), Style::default().fg(Color::Blue)),
+                    Span::raw(format!(" {:>4} ({:4.1}%)", cnt, pct)),
+                ]))
+            })
+            .collect();
+
+        let dist_widget = Paragraph::new(dist_lines).block(
+            Block::default().borders(Borders::ALL).title(Span::styled(
+                " Distribution ",
+                Style::default().fg(Color::Gray),
+            )),
+        );
+        f.render_widget(dist_widget, dist_area);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::LogRun;
+    use chrono::NaiveDate;
+    use ratatui::{Terminal, backend::TestBackend};
+    use std::path::PathBuf;
+
+    fn sample_session() -> LogSession {
+        let base = NaiveDate::from_ymd_opt(2026, 12, 12)
+            .unwrap()
+            .and_hms_opt(18, 0, 0)
+            .unwrap();
+        let runs = vec![
+            LogRun {
+                exit_dt: base,
+                total_ms: None,
+                load_ms: None,
+                ingame_ms: Some(18_000),
+                has_stash: false,
+                is_menu_afk: false,
+                is_town_afk: false,
+            },
+            LogRun {
+                exit_dt: base + chrono::Duration::seconds(22),
+                total_ms: Some(22_000),
+                load_ms: Some(4_500),
+                ingame_ms: Some(17_500),
+                has_stash: false,
+                is_menu_afk: false,
+                is_town_afk: false,
+            },
+            LogRun {
+                exit_dt: base + chrono::Duration::seconds(58),
+                total_ms: Some(36_000),
+                load_ms: Some(18_000),
+                ingame_ms: Some(18_000),
+                has_stash: false,
+                is_menu_afk: true,
+                is_town_afk: false,
+            },
+        ];
+        LogSession {
+            start_dt: base,
+            end_dt: base + chrono::Duration::seconds(58),
+            runs,
+            source: PathBuf::from("/tmp/blz-log-test.txt"),
+            is_live: false,
+        }
+    }
+
+    fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
+        let buf = terminal.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn browser_renders_list_and_switches_to_watch_and_back() {
+        let mut app = BrowserApp::new(vec![sample_session()]);
+        let live_log = PathBuf::from("/tmp/blz-log.txt");
+        let backend = TestBackend::new(140, 32);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        terminal
+            .draw(|f| draw(f, &mut app, &live_log, Some("sork")))
+            .unwrap();
+        let list_txt = buffer_text(&terminal);
+        assert!(list_txt.contains("Sessions"));
+        assert!(list_txt.contains("AFK%"));
+        assert!(list_txt.contains("Wall/h"));
+        assert!(list_txt.contains("Enter inspect"));
+
+        app.enter_selected(&live_log, Some("sork"));
+        terminal
+            .draw(|f| draw(f, &mut app, &live_log, Some("sork")))
+            .unwrap();
+        let watch_txt = buffer_text(&terminal);
+        assert!(watch_txt.contains("Drift (AFK%)"));
+        assert!(watch_txt.contains("Esc back"));
+
+        app.return_to_list();
+        assert!(matches!(app.mode, ViewMode::List));
+    }
+}

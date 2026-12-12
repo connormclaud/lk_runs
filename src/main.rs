@@ -1,8 +1,10 @@
+mod browser;
 mod watch;
 
 use std::collections::HashSet;
 use std::env;
 use std::fs;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -13,8 +15,8 @@ use comfy_table::{
 };
 use owo_colors::OwoColorize;
 
-const MAX_RUN_MS: i64 = 120_000;
-const MENU_PAUSE_MS: i64 = 10_000;
+const TOWN_AFK_MS: i64 = 120_000;
+const MENU_AFK_MS: i64 = 10_000;
 const CLUSTER_WINDOW_MS: i64 = 250;
 
 #[derive(Parser, Debug)]
@@ -62,6 +64,10 @@ struct Args {
     /// Launch live ratatui dashboard tailing blz-log.txt
     #[arg(long)]
     watch: bool,
+
+    /// Print plain-text summary instead of launching the interactive TUI
+    #[arg(long)]
+    plain: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -71,7 +77,14 @@ pub(crate) struct LogRun {
     pub(crate) load_ms: Option<i64>,
     pub(crate) ingame_ms: Option<i64>,
     pub(crate) has_stash: bool,
-    pub(crate) is_menu_pause: bool,
+    pub(crate) is_menu_afk: bool,
+    pub(crate) is_town_afk: bool,
+}
+
+impl LogRun {
+    pub(crate) fn is_afk(&self) -> bool {
+        self.is_menu_afk || self.is_town_afk
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -79,6 +92,8 @@ pub(crate) struct LogSession {
     pub(crate) start_dt: NaiveDateTime,
     pub(crate) end_dt: NaiveDateTime,
     pub(crate) runs: Vec<LogRun>,
+    pub(crate) source: PathBuf,
+    pub(crate) is_live: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -89,12 +104,13 @@ pub(crate) struct SessionStats {
     pub(crate) p75_s: Option<f64>,
     pub(crate) load_med_s: Option<f64>,
     pub(crate) load_p10_s: Option<f64>,
-    pub(crate) menu_pauses: usize,
+    pub(crate) afk_count: usize,
     pub(crate) ingame_med_s: Option<f64>,
     pub(crate) active_s: f64,
     pub(crate) wall_s: f64,
-    pub(crate) active_pct: Option<f64>,
+    pub(crate) afk_pct: Option<f64>,
     pub(crate) rph: f64,
+    pub(crate) wall_rph: f64,
     pub(crate) drift_s: Option<f64>,
 }
 
@@ -102,8 +118,112 @@ pub(crate) struct SessionStats {
 pub(crate) struct TimeBudget {
     pub(crate) load_s: f64,
     pub(crate) ingame_s: f64,
-    pub(crate) pause_s: f64,
+    pub(crate) afk_s: f64,
     pub(crate) total_s: f64,
+}
+
+pub(crate) const DIST_BUCKETS: &[(f64, f64, &str)] = &[
+    (0.0, 20.0, " 0-20s "),
+    (20.0, 23.0, "20-23s "),
+    (23.0, 25.0, "23-25s "),
+    (25.0, 28.0, "25-28s "),
+    (28.0, 32.0, "28-32s "),
+    (32.0, 45.0, "32-45s "),
+    (45.0, f64::INFINITY, "45s+   "),
+];
+
+pub(crate) struct AggregateSummary {
+    pub(crate) active_cycles: usize,
+    pub(crate) total_cycles: usize,
+    pub(crate) sessions: usize,
+    pub(crate) active_s: f64,
+    pub(crate) wall_s: f64,
+    pub(crate) clean_total_s: f64,
+    pub(crate) all_chrono_totals: Vec<f64>,
+    pub(crate) all_total: Vec<f64>,
+    pub(crate) all_clean_loads: Vec<f64>,
+    pub(crate) all_ingame: Vec<f64>,
+    pub(crate) clean_total: Vec<f64>,
+    pub(crate) stash_total: Vec<f64>,
+    pub(crate) total_afk_count: usize,
+    pub(crate) budget: TimeBudget,
+}
+
+impl AggregateSummary {
+    pub(crate) fn from_sessions(sessions: &[LogSession], stats: &[SessionStats]) -> Self {
+        let mut all_runs: Vec<LogRun> = Vec::new();
+        let mut all_chrono_totals: Vec<f64> = Vec::new();
+        let mut all_clean_loads: Vec<f64> = Vec::new();
+        let mut all_ingame: Vec<f64> = Vec::new();
+        let mut clean_total: Vec<f64> = Vec::new();
+        let mut stash_total: Vec<f64> = Vec::new();
+        let mut total_afk_count = 0usize;
+        let mut total_cycles = 0usize;
+        let mut wall_s = 0.0_f64;
+
+        for (s, st) in sessions.iter().zip(stats.iter()) {
+            total_afk_count += st.afk_count;
+            total_cycles += s.runs.len().saturating_sub(1);
+            wall_s += st.wall_s;
+            all_runs.extend(s.runs.iter().cloned());
+
+            for r in &s.runs {
+                if !r.is_afk()
+                    && let Some(ms) = r.total_ms
+                {
+                    let sec = ms as f64 / 1000.0;
+                    all_chrono_totals.push(sec);
+                    if r.has_stash {
+                        stash_total.push(sec);
+                    } else {
+                        clean_total.push(sec);
+                    }
+                }
+                if let Some(ms) = r.load_ms
+                    && !r.is_menu_afk
+                {
+                    all_clean_loads.push(ms as f64 / 1000.0);
+                }
+                if let Some(ms) = r.ingame_ms
+                    && !r.is_town_afk
+                {
+                    all_ingame.push(ms as f64 / 1000.0);
+                }
+            }
+        }
+
+        let mut all_total = all_chrono_totals.clone();
+        all_total.sort_by(|a, b| a.total_cmp(b));
+        all_clean_loads.sort_by(|a, b| a.total_cmp(b));
+        all_ingame.sort_by(|a, b| a.total_cmp(b));
+        clean_total.sort_by(|a, b| a.total_cmp(b));
+        stash_total.sort_by(|a, b| a.total_cmp(b));
+
+        let clean_total_s: f64 = all_total.iter().copied().fold(0.0, |a, b| a + b);
+        let budget = time_budget(&all_runs);
+        let active_s = if budget.total_s > 0.0 {
+            budget.load_s + budget.ingame_s
+        } else {
+            all_ingame.iter().copied().fold(0.0, |a, b| a + b)
+        };
+
+        Self {
+            active_cycles: all_total.len(),
+            total_cycles,
+            sessions: sessions.len(),
+            active_s,
+            wall_s,
+            clean_total_s,
+            all_chrono_totals,
+            all_total,
+            all_clean_loads,
+            all_ingame,
+            clean_total,
+            stash_total,
+            total_afk_count,
+            budget,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -293,24 +413,30 @@ pub(crate) fn parse_blz_log_str(
             TimelineEvent::Save(c) => {
                 if c.has_char && c.has_settings {
                     let exit_ms = c.start_ms;
-                    let load_anchor = current_mesh_ms.or(current_enter_ms);
+                    let load_anchor = match (current_mesh_ms, current_enter_ms) {
+                        (Some(m), Some(e)) => Some(m.min(e)),
+                        (m, e) => m.or(e),
+                    };
 
                     let total_ms = prev_exit_ms.and_then(|pe| {
                         let dt = exit_ms - pe;
-                        (dt > 0 && dt < MAX_RUN_MS).then_some(dt)
+                        (dt > 0).then_some(dt)
                     });
                     let load_ms = match (prev_exit_ms, load_anchor) {
                         (Some(pe), Some(la)) => {
                             let dt = la - pe;
-                            (dt > 0 && dt < MAX_RUN_MS).then_some(dt)
+                            (dt > 0).then_some(dt)
                         }
                         _ => None,
                     };
                     let ingame_ms = load_anchor.and_then(|la| {
                         let dt = exit_ms - la;
-                        (dt > 0 && dt < MAX_RUN_MS).then_some(dt)
+                        (dt > 0).then_some(dt)
                     });
-                    let is_menu_pause = load_ms.is_some_and(|l| l > MENU_PAUSE_MS);
+                    let is_menu_afk = load_ms.is_some_and(|l| l > MENU_AFK_MS);
+                    let is_town_afk = ingame_ms.is_some_and(|ig| ig >= TOWN_AFK_MS)
+                        || (load_anchor.is_none()
+                            && total_ms.is_some_and(|t| t >= TOWN_AFK_MS));
 
                     runs.push(LogRun {
                         exit_dt: c.start_dt,
@@ -318,7 +444,8 @@ pub(crate) fn parse_blz_log_str(
                         load_ms,
                         ingame_ms,
                         has_stash: mid_stash_saves > 0,
-                        is_menu_pause,
+                        is_menu_afk,
+                        is_town_afk,
                     });
 
                     prev_exit_ms = Some(exit_ms);
@@ -326,7 +453,7 @@ pub(crate) fn parse_blz_log_str(
                     current_enter_ms = None;
                     mid_stash_saves = 0;
                 } else {
-                    if c.has_char && current_enter_ms.is_none() {
+                    if (c.has_char || c.has_shared_stash) && current_enter_ms.is_none() {
                         current_enter_ms = Some(c.start_ms);
                     }
                     if c.has_shared_stash {
@@ -348,6 +475,8 @@ pub(crate) fn parse_blz_log_str(
         start_dt,
         end_dt,
         runs,
+        source: PathBuf::new(),
+        is_live: false,
     })
 }
 
@@ -356,8 +485,12 @@ fn load_log_sessions(
     live_log: &Path,
     character: Option<&str>,
 ) -> Result<Vec<LogSession>> {
-    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut paths: Vec<(PathBuf, bool)> = Vec::new();
 
+    // Check live log first so it wins deduplication over an archived snapshot.
+    if live_log.is_file() {
+        paths.push((live_log.to_path_buf(), true));
+    }
     if archive_dir.is_dir() {
         for entry in fs::read_dir(archive_dir)
             .with_context(|| format!("failed reading {}", archive_dir.display()))?
@@ -369,25 +502,24 @@ fn load_log_sessions(
                 && name.starts_with("blz-log")
                 && name.ends_with(".txt")
             {
-                paths.push(path);
+                paths.push((path, false));
             }
         }
-    }
-    if live_log.is_file() {
-        paths.push(live_log.to_path_buf());
     }
 
     let fallback_year = Local::now().year();
     let mut sessions: Vec<LogSession> = Vec::new();
     let mut seen_starts: HashSet<NaiveDateTime> = HashSet::new();
 
-    for path in paths {
+    for (path, is_live) in paths {
         let Ok(content) = fs::read_to_string(&path) else {
             continue;
         };
-        if let Some(sess) = parse_blz_log_str(&content, character, fallback_year)
+        if let Some(mut sess) = parse_blz_log_str(&content, character, fallback_year)
             && seen_starts.insert(sess.start_dt)
         {
+            sess.source = path;
+            sess.is_live = is_live;
             sessions.push(sess);
         }
     }
@@ -396,7 +528,7 @@ fn load_log_sessions(
     Ok(sessions)
 }
 
-fn percentile(sorted: &[f64], p: f64) -> f64 {
+pub(crate) fn percentile(sorted: &[f64], p: f64) -> f64 {
     if sorted.is_empty() {
         return 0.0;
     }
@@ -410,14 +542,14 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[lo] * (1.0 - frac) + sorted[hi] * frac
 }
 
-fn mean(vals: &[f64]) -> f64 {
+pub(crate) fn mean(vals: &[f64]) -> f64 {
     if vals.is_empty() {
         return 0.0;
     }
     vals.iter().copied().fold(0.0, |a, b| a + b) / vals.len() as f64
 }
 
-fn compute_drift(chronological_totals: &[f64]) -> Option<f64> {
+pub(crate) fn compute_drift(chronological_totals: &[f64]) -> Option<f64> {
     if chronological_totals.len() < 4 {
         return None;
     }
@@ -433,20 +565,22 @@ pub(crate) fn compute_stats(runs: &[LogRun]) -> SessionStats {
     let mut chrono_totals: Vec<f64> = Vec::new();
     let mut clean_loads: Vec<f64> = Vec::new();
     let mut ingames: Vec<f64> = Vec::new();
-    let mut menu_pauses = 0usize;
+    let mut afk_count = 0usize;
 
     for r in runs {
-        if let Some(ms) = r.total_ms {
+        if r.is_afk() {
+            afk_count += 1;
+        } else if let Some(ms) = r.total_ms {
             chrono_totals.push(ms as f64 / 1000.0);
         }
-        if let Some(ms) = r.load_ms {
-            if r.is_menu_pause {
-                menu_pauses += 1;
-            } else {
-                clean_loads.push(ms as f64 / 1000.0);
-            }
+        if let Some(ms) = r.load_ms
+            && !r.is_menu_afk
+        {
+            clean_loads.push(ms as f64 / 1000.0);
         }
-        if let Some(ms) = r.ingame_ms {
+        if let Some(ms) = r.ingame_ms
+            && !r.is_town_afk
+        {
             ingames.push(ms as f64 / 1000.0);
         }
     }
@@ -458,8 +592,11 @@ pub(crate) fn compute_stats(runs: &[LogRun]) -> SessionStats {
     clean_loads.sort_by(|a, b| a.total_cmp(b));
     ingames.sort_by(|a, b| a.total_cmp(b));
 
-    let active_s: f64 = if !totals.is_empty() {
-        totals.iter().copied().fold(0.0, |a, b| a + b)
+    let budget = time_budget(runs);
+    let clean_total_s: f64 = totals.iter().copied().fold(0.0, |a, b| a + b);
+
+    let active_s: f64 = if budget.total_s > 0.0 {
+        budget.load_s + budget.ingame_s
     } else {
         ingames.iter().copied().fold(0.0, |a, b| a + b)
     };
@@ -469,14 +606,21 @@ pub(crate) fn compute_stats(runs: &[LogRun]) -> SessionStats {
         _ => 0.0,
     };
 
-    let active_pct = if wall_s > 0.0 && !totals.is_empty() {
-        Some((100.0 * active_s / wall_s).clamp(0.0, 100.0))
+    let afk_pct = if budget.total_s > 0.0 {
+        Some((100.0 * budget.afk_s / budget.total_s).clamp(0.0, 100.0))
     } else {
         None
     };
 
-    let rph = if active_s > 0.0 && !totals.is_empty() {
-        totals.len() as f64 / (active_s / 3600.0)
+    let rph = if clean_total_s > 0.0 && !totals.is_empty() {
+        totals.len() as f64 / (clean_total_s / 3600.0)
+    } else {
+        0.0
+    };
+
+    let completed_cycles = runs.len().saturating_sub(1);
+    let wall_rph = if wall_s > 0.0 && completed_cycles > 0 {
+        completed_cycles as f64 / (wall_s / 3600.0)
     } else {
         0.0
     };
@@ -488,12 +632,13 @@ pub(crate) fn compute_stats(runs: &[LogRun]) -> SessionStats {
         p75_s: (!totals.is_empty()).then(|| percentile(&totals, 0.75)),
         load_med_s: (!clean_loads.is_empty()).then(|| percentile(&clean_loads, 0.50)),
         load_p10_s: (!clean_loads.is_empty()).then(|| percentile(&clean_loads, 0.10)),
-        menu_pauses,
+        afk_count,
         ingame_med_s: (!ingames.is_empty()).then(|| percentile(&ingames, 0.50)),
         active_s,
         wall_s,
-        active_pct,
+        afk_pct,
         rph,
+        wall_rph,
         drift_s,
     }
 }
@@ -501,32 +646,39 @@ pub(crate) fn compute_stats(runs: &[LogRun]) -> SessionStats {
 pub(crate) fn time_budget(runs: &[LogRun]) -> TimeBudget {
     let mut load_s = 0.0_f64;
     let mut ingame_s = 0.0_f64;
-    let mut pause_s = 0.0_f64;
+    let mut afk_s = 0.0_f64;
 
     for r in runs {
-        let (Some(l_ms), Some(ig_ms)) = (r.load_ms, r.ingame_ms) else {
+        let Some(t_ms) = r.total_ms else {
             continue;
         };
-        if r.total_ms.is_none() {
-            continue;
-        }
-        if r.is_menu_pause {
-            pause_s += l_ms as f64 / 1000.0;
+        if let (Some(l_ms), Some(ig_ms)) = (r.load_ms, r.ingame_ms) {
+            if r.is_menu_afk {
+                afk_s += l_ms as f64 / 1000.0;
+            } else {
+                load_s += l_ms as f64 / 1000.0;
+            }
+            if r.is_town_afk {
+                afk_s += ig_ms as f64 / 1000.0;
+            } else {
+                ingame_s += ig_ms as f64 / 1000.0;
+            }
+        } else if r.is_afk() {
+            afk_s += t_ms as f64 / 1000.0;
         } else {
-            load_s += l_ms as f64 / 1000.0;
+            ingame_s += t_ms as f64 / 1000.0;
         }
-        ingame_s += ig_ms as f64 / 1000.0;
     }
-    let total_s = load_s + ingame_s + pause_s;
+    let total_s = load_s + ingame_s + afk_s;
     TimeBudget {
         load_s,
         ingame_s,
-        pause_s,
+        afk_s,
         total_s,
     }
 }
 
-fn sparkline(vals: &[f64], max_len: usize) -> String {
+pub(crate) fn sparkline(vals: &[f64], max_len: usize) -> String {
     const BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     if vals.is_empty() {
         return String::new();
@@ -552,7 +704,7 @@ fn sparkline(vals: &[f64], max_len: usize) -> String {
         .collect()
 }
 
-fn bar(pct: f64, width: usize) -> String {
+pub(crate) fn bar(pct: f64, width: usize) -> String {
     let filled = ((pct / 100.0) * width as f64).round().clamp(0.0, width as f64) as usize;
     let mut s = String::with_capacity(width * 3);
     for _ in 0..filled {
@@ -564,30 +716,41 @@ fn bar(pct: f64, width: usize) -> String {
     s
 }
 
-fn format_budget_bar(b: &TimeBudget, width: usize) -> String {
+fn format_budget_bar(b: &TimeBudget, afk_count: usize, width: usize) -> String {
     if b.total_s <= 0.0 {
         return String::new();
     }
     let lp = 100.0 * b.load_s / b.total_s;
     let ip = 100.0 * b.ingame_s / b.total_s;
-    let pp = 100.0 * b.pause_s / b.total_s;
+    let ap = 100.0 * b.afk_s / b.total_s;
 
     let wl = ((lp / 100.0) * width as f64).round() as usize;
-    let wp = ((pp / 100.0) * width as f64).round() as usize;
-    let wi = width.saturating_sub(wl + wp);
+    let wa = (((ap / 100.0) * width as f64).round() as usize).min(width.saturating_sub(wl));
+    let wi = width.saturating_sub(wl + wa);
+
+    let afk_label = if b.afk_s >= 1.0 && afk_count > 0 {
+        format!(
+            "AFK {ap:.0}% ({}, {afk_count} breaks)",
+            format_duration(b.afk_s.round() as i64)
+        )
+    } else if b.afk_s >= 1.0 {
+        format!("AFK {ap:.0}% ({})", format_duration(b.afk_s.round() as i64))
+    } else {
+        format!("AFK {ap:.0}%")
+    };
 
     format!(
         "{}{}{}  {}  {}  {}",
         "█".repeat(wl).cyan(),
         "█".repeat(wi).green(),
-        "█".repeat(wp).yellow(),
+        "█".repeat(wa).yellow(),
         format!("Load {lp:.0}%").cyan(),
         format!("InGame {ip:.0}%").green(),
-        format!("Pause {pp:.0}%").yellow()
+        afk_label.yellow()
     )
 }
 
-fn format_duration(total_s: i64) -> String {
+pub(crate) fn format_duration(total_s: i64) -> String {
     let mut rem = total_s.max(0);
     let d = rem / 86_400;
     rem %= 86_400;
@@ -612,14 +775,21 @@ fn format_duration(total_s: i64) -> String {
     out
 }
 
-fn format_opt_sec1(ms: Option<i64>) -> String {
+pub(crate) fn format_compact_ms(ms: Option<i64>) -> String {
     match ms {
-        Some(v) => format!("{:4.1}s", v as f64 / 1000.0),
-        None => "   - ".to_string(),
+        Some(v) if v >= 3_600_000 => {
+            let total_m = (v as f64 / 60_000.0).round() as i64;
+            format!("{:>6}", format!("{}h{:02}m", total_m / 60, total_m % 60))
+        }
+        Some(v) if v >= 100_000 => {
+            format!("{:>6}", format_duration((v as f64 / 1000.0).round() as i64))
+        }
+        Some(v) => format!("{:5.1}s", v as f64 / 1000.0),
+        None => "    -".to_string(),
     }
 }
 
-fn format_drift_plain(drift: Option<f64>) -> String {
+pub(crate) fn format_drift_plain(drift: Option<f64>) -> String {
     match drift {
         Some(d) => format!("{d:+.1}s"),
         None => "-".to_string(),
@@ -688,6 +858,13 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    if std::io::stdout().is_terminal() && !args.runs && !args.plain {
+        return browser::run(filtered, &live_log, character);
+    }
+
+    let stats: Vec<SessionStats> = filtered.iter().map(|s| compute_stats(&s.runs)).collect();
+    let summary = AggregateSummary::from_sessions(&filtered, &stats);
+
     let mut table = Table::new();
     table.load_style(UTF8_HORIZONTAL_ONLY).set_header(vec![
         Cell::new("Start").add_attribute(Attribute::Bold),
@@ -699,45 +876,14 @@ fn main() -> Result<()> {
         rcell("Load(p10)").add_attribute(Attribute::Bold),
         rcell("InGame").add_attribute(Attribute::Bold),
         rcell("Run/h").add_attribute(Attribute::Bold),
-        rcell("Act%").add_attribute(Attribute::Bold),
+        rcell("Wall/h").add_attribute(Attribute::Bold),
+        rcell("AFK%").add_attribute(Attribute::Bold),
         rcell("Drift").add_attribute(Attribute::Bold),
     ]);
 
-    let mut all_runs: Vec<LogRun> = Vec::new();
-    let mut all_chrono_totals: Vec<f64> = Vec::new();
-    let mut all_clean_loads: Vec<f64> = Vec::new();
-    let mut all_ingame: Vec<f64> = Vec::new();
-    let mut clean_total: Vec<f64> = Vec::new();
-    let mut stash_total: Vec<f64> = Vec::new();
-    let mut total_menu_pauses = 0usize;
-    let mut total_wall_s = 0.0_f64;
     let mut prev_date: Option<NaiveDate> = None;
 
-    for s in &filtered {
-        let st = compute_stats(&s.runs);
-        total_menu_pauses += st.menu_pauses;
-        total_wall_s += st.wall_s;
-        all_runs.extend(s.runs.iter().cloned());
-
-        for r in &s.runs {
-            if let Some(ms) = r.total_ms {
-                let sec = ms as f64 / 1000.0;
-                all_chrono_totals.push(sec);
-                if r.has_stash {
-                    stash_total.push(sec);
-                } else {
-                    clean_total.push(sec);
-                }
-            }
-            if let Some(ms) = r.load_ms
-                && !r.is_menu_pause
-            {
-                all_clean_loads.push(ms as f64 / 1000.0);
-            }
-            if let Some(ms) = r.ingame_ms {
-                all_ingame.push(ms as f64 / 1000.0);
-            }
-        }
+    for (s, st) in filtered.iter().zip(stats.iter()) {
 
         let date = s.start_dt.date();
         let start_str = if prev_date == Some(date) {
@@ -761,15 +907,7 @@ fn main() -> Result<()> {
             _ => rcell("-").fg(Color::DarkGrey),
         };
         let load_cell = match (st.load_med_s, st.load_p10_s) {
-            (Some(m), Some(p)) => {
-                let suffix = if st.menu_pauses > 0 {
-                    format!(" +{}p", st.menu_pauses)
-                } else {
-                    String::new()
-                };
-                rcell(format!("{m:.1}({p:.1}){suffix}")).fg(Color::Cyan)
-            }
-            _ if st.menu_pauses > 0 => rcell(format!("{}p", st.menu_pauses)).fg(Color::Yellow),
+            (Some(m), Some(p)) => rcell(format!("{m:.1}({p:.1})")).fg(Color::Cyan),
             _ => rcell("-").fg(Color::DarkGrey),
         };
         let ig_cell = match st.ingame_med_s {
@@ -781,9 +919,14 @@ fn main() -> Result<()> {
         } else {
             rcell("-").fg(Color::DarkGrey)
         };
-        let act_cell = match st.active_pct {
-            Some(p) if p >= 90.0 => rcell(format!("{p:.0}%")).fg(Color::Green),
-            Some(p) if p < 75.0 => rcell(format!("{p:.0}%")).fg(Color::Yellow),
+        let wall_rph_cell = if st.wall_rph > 0.0 {
+            rcell(format!("{:.1}", st.wall_rph)).fg(Color::DarkGrey)
+        } else {
+            rcell("-").fg(Color::DarkGrey)
+        };
+        let afk_cell = match st.afk_pct {
+            Some(p) if p <= 10.0 => rcell(format!("{p:.0}%")).fg(Color::Green),
+            Some(p) if p > 25.0 => rcell(format!("{p:.0}%")).fg(Color::Yellow),
             Some(p) => rcell(format!("{p:.0}%")),
             None => rcell("-").fg(Color::DarkGrey),
         };
@@ -804,7 +947,8 @@ fn main() -> Result<()> {
             load_cell,
             ig_cell,
             rph_cell,
-            act_cell,
+            wall_rph_cell,
+            afk_cell,
             drift_cell,
         ]);
     }
@@ -825,54 +969,64 @@ fn main() -> Result<()> {
                 .bold()
             );
             for (idx, r) in s.runs.iter().enumerate() {
-                let delta = match (r.total_ms, st.med_s) {
-                    (Some(ms), Some(m)) => {
-                        let d = ms as f64 / 1000.0 - m;
-                        if d <= -0.5 {
-                            format!("{d:+5.1}s").green().to_string()
-                        } else if d >= 1.0 {
-                            format!("{d:+5.1}s").yellow().to_string()
-                        } else {
-                            format!("{d:+5.1}s").dimmed().to_string()
+                let delta = if r.is_afk() {
+                    "    - ".dimmed().to_string()
+                } else {
+                    match (r.total_ms, st.med_s) {
+                        (Some(ms), Some(m)) => {
+                            let d = ms as f64 / 1000.0 - m;
+                            if d <= -0.5 {
+                                format!("{d:+5.1}s").green().to_string()
+                            } else if d >= 1.0 {
+                                format!("{d:+5.1}s").yellow().to_string()
+                            } else {
+                                format!("{d:+5.1}s").dimmed().to_string()
+                            }
                         }
+                        _ => "    - ".dimmed().to_string(),
                     }
-                    _ => "    - ".dimmed().to_string(),
                 };
                 let mut tags = String::new();
                 if r.has_stash {
                     tags.push_str(&format!(" {}", "[stash]".magenta()));
                 }
-                if r.is_menu_pause {
-                    tags.push_str(&format!(" {}", "[pause]".yellow()));
+                if r.is_afk() {
+                    tags.push_str(&format!(" {}", "[afk]".yellow()));
                 }
+                let load_str = if r.is_menu_afk {
+                    format_compact_ms(r.load_ms).yellow().to_string()
+                } else {
+                    format_compact_ms(r.load_ms).cyan().to_string()
+                };
+                let ig_str = if r.is_town_afk {
+                    format_compact_ms(r.ingame_ms).yellow().to_string()
+                } else {
+                    format_compact_ms(r.ingame_ms)
+                };
                 println!(
                     "  {:>3}  {}  {} ({})  load={}  ingame={}{}",
                     idx + 1,
                     r.exit_dt.format("%H:%M:%S").to_string().dimmed(),
-                    format_opt_sec1(r.total_ms).bold(),
+                    format_compact_ms(r.total_ms).bold(),
                     delta,
-                    format_opt_sec1(r.load_ms).cyan(),
-                    format_opt_sec1(r.ingame_ms),
+                    load_str,
+                    ig_str,
                     tags
                 );
             }
         }
     }
 
-    if !all_chrono_totals.is_empty() || !all_ingame.is_empty() {
-        let mut all_total = all_chrono_totals.clone();
-        all_total.sort_by(|a, b| a.total_cmp(b));
-        all_clean_loads.sort_by(|a, b| a.total_cmp(b));
-        all_ingame.sort_by(|a, b| a.total_cmp(b));
-        clean_total.sort_by(|a, b| a.total_cmp(b));
-        stash_total.sort_by(|a, b| a.total_cmp(b));
-
-        let total_s: f64 = all_total.iter().copied().fold(0.0, |a, b| a + b);
-        let wall_pct = if total_wall_s > 0.0 && total_s > 0.0 {
+    if !summary.all_chrono_totals.is_empty()
+        || !summary.all_ingame.is_empty()
+        || summary.budget.total_s > 0.0
+        || summary.total_afk_count > 0
+    {
+        let wall_pct = if summary.wall_s > 0.0 && summary.budget.total_s > 0.0 {
             format!(
-                ", {:.0}% active of {} wall",
-                (100.0 * total_s / total_wall_s).clamp(0.0, 100.0),
-                format_duration(total_wall_s.round() as i64)
+                ", {:.0}% AFK of {} wall",
+                (100.0 * summary.budget.afk_s / summary.budget.total_s).clamp(0.0, 100.0),
+                format_duration(summary.wall_s.round() as i64)
             )
         } else {
             String::new()
@@ -882,96 +1036,95 @@ fn main() -> Result<()> {
         println!(
             "{}",
             format!(
-                "Summary: {} timed cycles across {} sessions ({}{})",
-                all_total.len(),
-                filtered.len(),
-                format_duration(total_s.round() as i64),
+                "Summary: {} active cycles ({} total) across {} sessions ({}{})",
+                summary.active_cycles,
+                summary.total_cycles,
+                summary.sessions,
+                format_duration(summary.active_s.round() as i64),
                 wall_pct
             )
             .bold()
         );
 
-        if !all_total.is_empty() {
-            println!(
-                "  {}  best={}  med={}  mean={:.1}s  p25-p75={:.1}-{:.1}s  pace={}",
-                "Overall ".bold(),
-                format!("{:.1}s", all_total[0]).green().bold(),
-                format!("{:.1}s", percentile(&all_total, 0.50)).bold(),
-                mean(&all_total),
-                percentile(&all_total, 0.25),
-                percentile(&all_total, 0.75),
-                format!("{:.1}/hr", all_total.len() as f64 / (total_s / 3600.0)).bright_cyan()
-            );
-            let budget = time_budget(&all_runs);
-            if budget.total_s > 0.0 {
-                println!("  {}  {}", "Budget  ".bold(), format_budget_bar(&budget, 28));
-            }
-            println!(
-                "  {}  {}  drift={}",
-                "Trend   ".bold(),
-                sparkline(&all_chrono_totals, 32).bright_blue(),
-                format_drift_colored(compute_drift(&all_chrono_totals))
-            );
-        }
-        if !all_clean_loads.is_empty() || total_menu_pauses > 0 {
-            let floor_str = if !all_clean_loads.is_empty() {
-                format!(
-                    "p10={}  med={}  min={:.1}s",
-                    format!("{:.1}s", percentile(&all_clean_loads, 0.10)).cyan().bold(),
-                    format!("{:.1}s", percentile(&all_clean_loads, 0.50)).cyan(),
-                    all_clean_loads[0]
-                )
-            } else {
-                "no clean loads".dimmed().to_string()
-            };
-            let pause_str = if total_menu_pauses > 0 {
-                format!(
-                    "  {}",
-                    format!("({total_menu_pauses} menu pauses >10s)").yellow()
-                )
+        if !summary.all_total.is_empty() {
+            let active_pace = summary.all_total.len() as f64 / (summary.clean_total_s / 3600.0);
+            let wall_pace_str = if summary.wall_s > 0.0 && summary.total_cycles > 0 {
+                let wall_pace = summary.total_cycles as f64 / (summary.wall_s / 3600.0);
+                format!(" {}", format!("({wall_pace:.1}/hr wall)").dimmed())
             } else {
                 String::new()
             };
-            println!("  {}  {}{}", "Load    ".bold(), floor_str, pause_str);
+            println!(
+                "  {}  best={}  med={}  mean={:.1}s  p25-p75={:.1}-{:.1}s  pace={}{}",
+                "Overall ".bold(),
+                format!("{:.1}s", summary.all_total[0]).green().bold(),
+                format!("{:.1}s", percentile(&summary.all_total, 0.50)).bold(),
+                mean(&summary.all_total),
+                percentile(&summary.all_total, 0.25),
+                percentile(&summary.all_total, 0.75),
+                format!("{active_pace:.1}/hr").bright_cyan(),
+                wall_pace_str
+            );
         }
-        if !all_ingame.is_empty() {
+        if summary.budget.total_s > 0.0 {
+            println!(
+                "  {}  {}",
+                "Budget  ".bold(),
+                format_budget_bar(&summary.budget, summary.total_afk_count, 28)
+            );
+        }
+        if !summary.all_total.is_empty() {
+            println!(
+                "  {}  {}  drift={}",
+                "Trend   ".bold(),
+                sparkline(&summary.all_chrono_totals, 32).bright_blue(),
+                format_drift_colored(compute_drift(&summary.all_chrono_totals))
+            );
+        }
+        if !summary.all_clean_loads.is_empty() {
+            println!(
+                "  {}  p10={}  med={}  min={:.1}s",
+                "Load    ".bold(),
+                format!("{:.1}s", percentile(&summary.all_clean_loads, 0.10))
+                    .cyan()
+                    .bold(),
+                format!("{:.1}s", percentile(&summary.all_clean_loads, 0.50)).cyan(),
+                summary.all_clean_loads[0]
+            );
+        }
+        if !summary.all_ingame.is_empty() {
             println!(
                 "  {}  min={:.1}s  p25={:.1}s  med={:.1}s  p75={:.1}s",
                 "In-Game ".bold(),
-                all_ingame[0],
-                percentile(&all_ingame, 0.25),
-                percentile(&all_ingame, 0.50),
-                percentile(&all_ingame, 0.75)
+                summary.all_ingame[0],
+                percentile(&summary.all_ingame, 0.25),
+                percentile(&summary.all_ingame, 0.50),
+                percentile(&summary.all_ingame, 0.75)
             );
         }
-        if !clean_total.is_empty() && !stash_total.is_empty() {
+        if !summary.clean_total.is_empty() && !summary.stash_total.is_empty() {
             println!(
                 "  {}  clean={} (med {:.1}s)  stash={} (med {:.1}s)",
                 "Stash   ".bold(),
-                clean_total.len(),
-                percentile(&clean_total, 0.50),
-                stash_total.len().to_string().magenta(),
-                percentile(&stash_total, 0.50)
+                summary.clean_total.len(),
+                percentile(&summary.clean_total, 0.50),
+                summary.stash_total.len().to_string().magenta(),
+                percentile(&summary.stash_total, 0.50)
             );
         }
 
-        if total_s > 0.0 {
-            let buckets: &[(f64, f64, &str)] = &[
-                (0.0, 20.0, " 0-20s "),
-                (20.0, 23.0, "20-23s "),
-                (23.0, 25.0, "23-25s "),
-                (25.0, 28.0, "25-28s "),
-                (28.0, 32.0, "28-32s "),
-                (32.0, 45.0, "32-45s "),
-                (45.0, MAX_RUN_MS as f64 / 1000.0, "45-120s"),
-            ];
+        if summary.clean_total_s > 0.0 {
             println!("  {}", "Distribution:".bold());
-            for &(lo, hi, label) in buckets {
-                let cnt = all_total.iter().filter(|&&d| d >= lo && d < hi).count();
+            for &(lo, hi, label) in DIST_BUCKETS {
+                let cnt = summary
+                    .all_total
+                    .iter()
+                    .filter(|&&d| d >= lo && d < hi)
+                    .count();
                 if cnt == 0 {
                     continue;
                 }
-                let pct = 100.0 * cnt as f64 / all_total.len() as f64;
+                let pct = 100.0 * cnt as f64 / summary.all_total.len() as f64;
                 println!(
                     "    {}  {}  {:>4} ({:4.1}%)",
                     label,
@@ -1012,22 +1165,69 @@ mod tests {
         let r2 = &sess.runs[1];
         assert_eq!(r2.total_ms, Some(27_340));
         assert_eq!(r2.load_ms, Some(5_719));
-        assert!(!r2.is_menu_pause);
+        assert!(!r2.is_afk());
         assert!(r2.has_stash);
 
         let r3 = &sess.runs[2];
         assert_eq!(r3.load_ms, Some(16_000));
-        assert!(r3.is_menu_pause);
+        assert!(r3.is_menu_afk);
+        assert!(r3.is_afk());
         assert!(!r3.has_stash);
 
         let st = compute_stats(&sess.runs);
-        assert_eq!(st.menu_pauses, 1);
+        assert_eq!(st.afk_count, 1);
         assert_eq!(st.load_p10_s, Some(5.719));
+        // Menu AFK run is excluded from active median (only r2 = 27.34s)
+        assert!((st.med_s.unwrap() - 27.34).abs() < 1e-3);
+        // Wall pace spans all 2 cycles over 60.34s
+        assert!(st.wall_rph > 0.0 && st.wall_rph < st.rph);
 
         let b = time_budget(&sess.runs);
         assert!((b.load_s - 5.719).abs() < 1e-3);
-        assert!((b.pause_s - 16.0).abs() < 1e-3);
+        assert!((b.afk_s - 16.0).abs() < 1e-3);
         assert!(b.ingame_s > 30.0);
+        assert!((b.total_s - st.wall_s).abs() < 1e-3);
+    }
+
+    #[test]
+    fn tracks_uncapped_menu_and_town_afk_and_earliest_anchor() {
+        let log = "\
+12/12 20:00:00.000  [SaveSystem/4] [<>:0]: Mounting sork at c:/path in mode 4
+12/12 20:00:00.040  [SaveSystem/4] [<>:0]: Mounting Settings at c:/path in mode 4
+12/12 20:00:05.000  [SaveSystem/4] [<>:0]: Mounting sork at c:/path in mode 4
+12/12 20:00:05.010  [SaveSystem/4] [<>:0]: Mounting ModernSharedStashSoftCoreV2 at c:/path in mode 4
+12/12 20:02:10.000  [Render/4] [<>:0]: Mesh vertex format is invalid. Filename: 'deer_shrine'
+12/12 20:02:30.000  [SaveSystem/4] [<>:0]: Mounting sork at c:/path in mode 4
+12/12 20:02:30.040  [SaveSystem/4] [<>:0]: Mounting Settings at c:/path in mode 4
+12/12 20:05:30.000  [Render/4] [<>:0]: Mesh vertex format is invalid. Filename: 'deer_shrine'
+12/12 20:05:50.000  [SaveSystem/4] [<>:0]: Mounting sork at c:/path in mode 4
+12/12 20:05:50.040  [SaveSystem/4] [<>:0]: Mounting Settings at c:/path in mode 4
+";
+        let sess = parse_blz_log_str(log, Some("sork"), 2026).expect("session");
+        assert_eq!(sess.runs.len(), 3);
+
+        // Run 2: stashed at +5s, stayed in town until +130s, exited at +150s
+        // Earliest anchor (+5s) -> clean load (5s), town AFK (145s >= 120s)
+        let r2 = &sess.runs[1];
+        assert_eq!(r2.load_ms, Some(5_000));
+        assert_eq!(r2.ingame_ms, Some(145_000));
+        assert!(!r2.is_menu_afk);
+        assert!(r2.is_town_afk);
+        assert!(r2.is_afk());
+
+        // Run 3: 180s menu AFK (>120s uncapped) + 20s normal in-game
+        let r3 = &sess.runs[2];
+        assert_eq!(r3.load_ms, Some(180_000));
+        assert_eq!(r3.ingame_ms, Some(20_000));
+        assert!(r3.is_menu_afk);
+        assert!(!r3.is_town_afk);
+        assert!(r3.is_afk());
+
+        let b = time_budget(&sess.runs);
+        assert!((b.load_s - 5.0).abs() < 1e-3);
+        assert!((b.ingame_s - 20.0).abs() < 1e-3);
+        assert!((b.afk_s - 325.0).abs() < 1e-3);
+        assert!((b.total_s - 350.0).abs() < 1e-3);
     }
 
     #[test]

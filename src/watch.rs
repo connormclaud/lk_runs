@@ -14,16 +14,19 @@ use ratatui::{
     widgets::{Axis, Bar, BarChart, BarGroup, Block, Borders, Cell, Chart, Dataset, GraphType, Paragraph, Row, Table},
 };
 
-use crate::{LogRun, TimeBudget, compute_stats, parse_blz_log_str, time_budget};
+use crate::{
+    LogRun, TimeBudget, compute_stats, format_compact_ms, format_duration, parse_blz_log_str,
+    time_budget,
+};
 
-struct WatchState {
-    session_start: Option<NaiveDateTime>,
-    runs: Vec<LogRun>,
+pub(crate) struct WatchState {
+    pub(crate) session_start: Option<NaiveDateTime>,
+    pub(crate) runs: Vec<LogRun>,
     last_len: Option<u64>,
 }
 
 impl WatchState {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             session_start: None,
             runs: Vec::new(),
@@ -31,7 +34,7 @@ impl WatchState {
         }
     }
 
-    fn refresh(&mut self, live_log: &Path, character: Option<&str>) {
+    pub(crate) fn refresh(&mut self, live_log: &Path, character: Option<&str>) {
         let Ok(meta) = fs::metadata(live_log) else {
             return;
         };
@@ -92,6 +95,17 @@ fn event_loop(
 }
 
 fn draw(f: &mut Frame, state: &WatchState, live_log: &Path, character: Option<&str>) {
+    draw_session(f, state.session_start, &state.runs, live_log, character, false);
+}
+
+pub(crate) fn draw_session(
+    f: &mut Frame,
+    session_start: Option<NaiveDateTime>,
+    runs: &[LogRun],
+    log_path: &Path,
+    character: Option<&str>,
+    can_return: bool,
+) {
     let area = f.area();
     let show_trend = area.height >= 28;
     let constraints: Vec<Constraint> = if show_trend {
@@ -117,32 +131,36 @@ fn draw(f: &mut Frame, state: &WatchState, live_log: &Path, character: Option<&s
         .constraints(constraints)
         .split(area);
 
-    let st = compute_stats(&state.runs);
-    let budget = time_budget(&state.runs);
+    let st = compute_stats(runs);
+    let budget = time_budget(runs);
 
-    draw_kpis(f, rows[0], &state.runs, &st);
+    draw_kpis(f, rows[0], runs, &st);
     draw_budget(f, rows[1], &budget);
-    draw_chart(f, rows[2], &state.runs, st.med_s, st.best_s);
+    draw_chart(f, rows[2], runs, st.med_s, st.best_s);
     let (table_idx, footer_idx) = if show_trend {
-        draw_rolling_median(f, rows[3], &state.runs, st.med_s);
+        draw_rolling_median(f, rows[3], runs, st.med_s);
         (4, 5)
     } else {
         (3, 4)
     };
-    draw_runs_table(f, rows[table_idx], &state.runs, st.med_s, st.best_s);
+    draw_runs_table(f, rows[table_idx], runs, st.med_s, st.best_s);
 
-    let sess_str = state
-        .session_start
+    let sess_str = session_start
         .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
         .unwrap_or_else(|| "waiting for runs...".to_string());
     let char_label = character.unwrap_or("all chars");
+    let keys_hint = if can_return {
+        "   [Esc back • q / Ctrl-C quit]"
+    } else {
+        "   [q / Esc / Ctrl-C to quit]"
+    };
     let footer = Paragraph::new(Line::from(vec![
         Span::styled(" lk_runs ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
         Span::styled(
-            format!("{} • {} • {}", char_label, sess_str, live_log.display()),
+            format!("{} • {} • {}", char_label, sess_str, log_path.display()),
             Style::default().fg(Color::DarkGray),
         ),
-        Span::styled("   [q / Ctrl-C to quit]", Style::default().fg(Color::Gray)),
+        Span::styled(keys_hint, Style::default().fg(Color::Gray)),
     ]));
     f.render_widget(footer, rows[footer_idx]);
 }
@@ -173,10 +191,11 @@ fn draw_kpis(f: &mut Frame, area: Rect, runs: &[LogRun], st: &crate::SessionStat
         .split(area);
 
     let runs_val = format!("{}", runs.len());
-    let pace_val = if st.rph > 0.0 {
-        format!("{:.1}/hr", st.rph)
-    } else {
-        "-".into()
+    let pace_val = match (st.rph > 0.0, st.wall_rph > 0.0) {
+        (true, true) => format!("{:.1}/hr ({:.0}w)", st.rph, st.wall_rph),
+        (true, false) => format!("{:.1}/hr", st.rph),
+        (false, true) => format!("- ({:.0}w)", st.wall_rph),
+        _ => "-".into(),
     };
     let med_val = match (st.med_s, st.p25_s, st.p75_s) {
         (Some(m), Some(a), Some(b)) => format!("{m:.1}s ({a:.0}-{b:.0})"),
@@ -191,8 +210,8 @@ fn draw_kpis(f: &mut Frame, area: Rect, runs: &[LogRun], st: &crate::SessionStat
         (Some(p10), Some(med)) => format!("{p10:.1}s / {med:.1}s"),
         _ => "-".into(),
     };
-    let (drift_val, drift_col) = match (st.drift_s, st.active_pct) {
-        (Some(d), Some(act)) => {
+    let (drift_val, drift_col) = match (st.drift_s, st.afk_pct) {
+        (Some(d), Some(afk)) => {
             let c = if d <= -0.3 {
                 Color::Green
             } else if d >= 0.5 {
@@ -200,9 +219,9 @@ fn draw_kpis(f: &mut Frame, area: Rect, runs: &[LogRun], st: &crate::SessionStat
             } else {
                 Color::Gray
             };
-            (format!("{d:+.1}s ({act:.0}%)"), c)
+            (format!("{d:+.1}s ({afk:.0}%)"), c)
         }
-        (None, Some(act)) => (format!("- ({act:.0}%)"), Color::Gray),
+        (None, Some(afk)) => (format!("- ({afk:.0}%)"), Color::Gray),
         _ => ("-".into(), Color::DarkGray),
     };
 
@@ -211,10 +230,10 @@ fn draw_kpis(f: &mut Frame, area: Rect, runs: &[LogRun], st: &crate::SessionStat
     f.render_widget(kpi_card(" Med (IQR) ", med_val, Color::White), cols[2]);
     f.render_widget(kpi_card(" Best PB ", best_val, Color::Green), cols[3]);
     f.render_widget(kpi_card(" Load p10/med ", load_val, Color::Cyan), cols[4]);
-    f.render_widget(kpi_card(" Drift (Act%) ", drift_val, drift_col), cols[5]);
+    f.render_widget(kpi_card(" Drift (AFK%) ", drift_val, drift_col), cols[5]);
 }
 
-fn draw_budget(f: &mut Frame, area: Rect, b: &TimeBudget) {
+pub(crate) fn draw_budget(f: &mut Frame, area: Rect, b: &TimeBudget) {
     let block = Block::default()
         .borders(Borders::ALL)
         .title(Span::styled(" Time Budget ", Style::default().fg(Color::Gray)));
@@ -232,27 +251,29 @@ fn draw_budget(f: &mut Frame, area: Rect, b: &TimeBudget) {
 
     let load_pct = 100.0 * b.load_s / b.total_s;
     let ig_pct = 100.0 * b.ingame_s / b.total_s;
-    let pause_pct = 100.0 * b.pause_s / b.total_s;
+    let afk_pct = 100.0 * b.afk_s / b.total_s;
 
-    let label = format!(
-        " Load {:.0}% | InGame {:.0}% | Pause {:.0}%",
-        load_pct, ig_pct, pause_pct
-    );
+    let afk_txt = if b.afk_s >= 1.0 {
+        format!("AFK {:.0}% ({})", afk_pct, format_duration(b.afk_s.round() as i64))
+    } else {
+        format!("AFK {:.0}%", afk_pct)
+    };
+    let label = format!(" Load {:.0}% | InGame {:.0}% | {}", load_pct, ig_pct, afk_txt);
     let bar_w = inner.width.saturating_sub(label.len() as u16 + 1) as usize;
 
     let w_load = ((load_pct / 100.0) * bar_w as f64).round() as usize;
-    let w_pause = ((pause_pct / 100.0) * bar_w as f64).round() as usize;
-    let w_ig = bar_w.saturating_sub(w_load + w_pause);
+    let w_afk = (((afk_pct / 100.0) * bar_w as f64).round() as usize).min(bar_w.saturating_sub(w_load));
+    let w_ig = bar_w.saturating_sub(w_load + w_afk);
 
     let line = Line::from(vec![
         Span::styled("█".repeat(w_load), Style::default().fg(Color::Cyan)),
         Span::styled("█".repeat(w_ig), Style::default().fg(Color::Green)),
-        Span::styled("█".repeat(w_pause), Style::default().fg(Color::Yellow)),
+        Span::styled("█".repeat(w_afk), Style::default().fg(Color::Yellow)),
         Span::styled(format!(" Load {:.0}%", load_pct), Style::default().fg(Color::Cyan)),
         Span::styled(" | ", Style::default().fg(Color::DarkGray)),
         Span::styled(format!("InGame {:.0}%", ig_pct), Style::default().fg(Color::Green)),
         Span::styled(" | ", Style::default().fg(Color::DarkGray)),
-        Span::styled(format!("Pause {:.0}%", pause_pct), Style::default().fg(Color::Yellow)),
+        Span::styled(afk_txt, Style::default().fg(Color::Yellow)),
     ]);
     f.render_widget(Paragraph::new(line), inner);
 }
@@ -339,7 +360,12 @@ fn draw_chart(
     let timed: Vec<(usize, &LogRun, f64)> = runs
         .iter()
         .enumerate()
-        .filter_map(|(i, r)| r.total_ms.map(|ms| (i + 1, r, ms as f64 / 1000.0)))
+        .filter_map(|(i, r)| {
+            (!r.is_afk())
+                .then_some(r.total_ms)
+                .flatten()
+                .map(|ms| (i + 1, r, ms as f64 / 1000.0))
+        })
         .collect();
 
     let inner_w = area.width.saturating_sub(2);
@@ -389,8 +415,6 @@ fn draw_chart(
             let is_pb = best_s.is_some_and(|b| (*sec - b).abs() < 0.05);
             let color = if is_pb {
                 Color::LightGreen
-            } else if r.is_menu_pause {
-                Color::Yellow
             } else if r.has_stash {
                 Color::Magenta
             } else if med_s.is_some_and(|m| *sec <= m) {
@@ -451,7 +475,12 @@ fn rolling_median_series(runs: &[LogRun], window: usize) -> Vec<(f64, f64)> {
     let timed: Vec<(usize, f64)> = runs
         .iter()
         .enumerate()
-        .filter_map(|(i, r)| r.total_ms.map(|ms| (i + 1, ms as f64 / 1000.0)))
+        .filter_map(|(i, r)| {
+            (!r.is_afk())
+                .then_some(r.total_ms)
+                .flatten()
+                .map(|ms| (i + 1, ms as f64 / 1000.0))
+        })
         .collect();
     let vals: Vec<f64> = timed.iter().map(|(_, s)| *s).collect();
     timed
@@ -572,36 +601,35 @@ fn build_run_row<'a>(
     med_s: Option<f64>,
     best_s: Option<f64>,
 ) -> Row<'a> {
-    let tot = r
-        .total_ms
-        .map(|v| format!("{:5.1}s", v as f64 / 1000.0))
-        .unwrap_or_else(|| "    -".into());
-    let (delta_str, delta_col) = match (r.total_ms, med_s) {
-        (Some(ms), Some(m)) => {
-            let d = ms as f64 / 1000.0 - m;
-            let c = if d <= -0.5 {
-                Color::Green
-            } else if d >= 1.0 {
-                Color::Yellow
-            } else {
-                Color::DarkGray
-            };
-            (format!("{d:+5.1}s"), c)
+    let tot = format_compact_ms(r.total_ms);
+    let (delta_str, delta_col) = if r.is_afk() {
+        ("    -".into(), Color::DarkGray)
+    } else {
+        match (r.total_ms, med_s) {
+            (Some(ms), Some(m)) => {
+                let d = ms as f64 / 1000.0 - m;
+                let c = if d <= -0.5 {
+                    Color::Green
+                } else if d >= 1.0 {
+                    Color::Yellow
+                } else {
+                    Color::DarkGray
+                };
+                (format!("{d:+5.1}s"), c)
+            }
+            _ => ("    -".into(), Color::DarkGray),
         }
-        _ => ("    -".into(), Color::DarkGray),
     };
-    let load = r
-        .load_ms
-        .map(|v| format!("{:5.1}s", v as f64 / 1000.0))
-        .unwrap_or_else(|| "    -".into());
-    let ig = r
-        .ingame_ms
-        .map(|v| format!("{:5.1}s", v as f64 / 1000.0))
-        .unwrap_or_else(|| "    -".into());
+    let load = format_compact_ms(r.load_ms);
+    let ig = format_compact_ms(r.ingame_ms);
 
-    let is_pb = match (r.total_ms, best_s) {
-        (Some(ms), Some(b)) => (ms as f64 / 1000.0 - b).abs() < 0.05,
-        _ => false,
+    let is_pb = if r.is_afk() {
+        false
+    } else {
+        match (r.total_ms, best_s) {
+            (Some(ms), Some(b)) => (ms as f64 / 1000.0 - b).abs() < 0.05,
+            _ => false,
+        }
     };
     let mut tags = Vec::new();
     if is_pb {
@@ -610,24 +638,29 @@ fn build_run_row<'a>(
     if r.has_stash {
         tags.push("stash");
     }
-    if r.is_menu_pause {
-        tags.push("pause");
+    if r.is_afk() {
+        tags.push("afk");
     }
     let tag_str = tags.join(" ");
     let tag_col = if is_pb {
         Color::LightGreen
+    } else if r.is_afk() {
+        Color::Yellow
     } else if r.has_stash {
         Color::Magenta
-    } else if r.is_menu_pause {
-        Color::Yellow
     } else {
         Color::DarkGray
     };
 
-    let load_col = if r.is_menu_pause {
+    let load_col = if r.is_menu_afk {
         Color::Yellow
     } else {
         Color::Cyan
+    };
+    let ig_cell = if r.is_town_afk {
+        Cell::from(ig).style(Style::default().fg(Color::Yellow))
+    } else {
+        Cell::from(ig)
     };
 
     Row::new(vec![
@@ -637,7 +670,7 @@ fn build_run_row<'a>(
         Cell::from(tot).style(Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
         Cell::from(delta_str).style(Style::default().fg(delta_col)),
         Cell::from(load).style(Style::default().fg(load_col)),
-        Cell::from(ig),
+        ig_cell,
         Cell::from(tag_str).style(Style::default().fg(tag_col)),
     ])
 }
@@ -744,7 +777,8 @@ mod tests {
                     load_ms: Some(5_000),
                     ingame_ms: Some(total_ms - 5_000),
                     has_stash: i == n - 1,
-                    is_menu_pause: false,
+                    is_menu_afk: false,
+                    is_town_afk: false,
                 }
             })
             .collect()
