@@ -698,7 +698,21 @@ fn draw_bottom_panels(f: &mut Frame, area: Rect, s: &AggregateSummary) {
             Style::default().fg(Color::Gray),
         ));
     }
-    if s.total_afk_count > 0 {
+    if s.budget.total_s > 0.0 && (s.budget.afk_s >= 1.0 || s.total_afk_count > 0) {
+        let afk_pct = (100.0 * s.budget.afk_s / s.budget.total_s).clamp(0.0, 100.0);
+        let pct_str = if afk_pct > 0.0 && afk_pct < 1.0 {
+            "<1%".to_string()
+        } else {
+            format!("{afk_pct:.0}%")
+        };
+        let afk_txt = if s.total_afk_count > 0 {
+            format!("{pct_str} afk ({})", s.total_afk_count)
+        } else {
+            format!("{pct_str} afk")
+        };
+        time_spans.push(sep());
+        time_spans.push(Span::styled(afk_txt, Style::default().fg(Color::Yellow)));
+    } else if s.total_afk_count > 0 {
         time_spans.push(sep());
         time_spans.push(Span::styled(
             format!("{} afk", s.total_afk_count),
@@ -707,24 +721,27 @@ fn draw_bottom_panels(f: &mut Frame, area: Rect, s: &AggregateSummary) {
     }
     lines.push(Line::from(time_spans));
 
-    // Cycle row
+    // Cycle row (fixed-width cells so Cycle / In-Game / Load align vertically)
     if !s.all_total.is_empty() {
         lines.push(Line::from(vec![
             lbl("Cycle"),
             Span::styled("mean ", Style::default().fg(Color::DarkGray)),
-            Span::styled(format!("{:.1}s", mean(&s.all_total)), Style::default().fg(Color::White)),
+            Span::styled(
+                format!("{:4.1}s", mean(&s.all_total)),
+                Style::default().fg(Color::White),
+            ),
             sep(),
             Span::styled("p25 ", Style::default().fg(Color::DarkGray)),
-            Span::raw(format!("{:.1}s", percentile(&s.all_total, 0.25))),
+            Span::raw(format!("{:4.1}s", percentile(&s.all_total, 0.25))),
             sep(),
             Span::styled("med ", Style::default().fg(Color::DarkGray)),
             Span::styled(
-                format!("{:.1}s", percentile(&s.all_total, 0.50)),
+                format!("{:4.1}s", percentile(&s.all_total, 0.50)),
                 Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
             ),
             sep(),
             Span::styled("p75 ", Style::default().fg(Color::DarkGray)),
-            Span::raw(format!("{:.1}s", percentile(&s.all_total, 0.75))),
+            Span::raw(format!("{:4.1}s", percentile(&s.all_total, 0.75))),
         ]));
     }
 
@@ -732,20 +749,23 @@ fn draw_bottom_panels(f: &mut Frame, area: Rect, s: &AggregateSummary) {
     if !s.all_ingame.is_empty() {
         lines.push(Line::from(vec![
             lbl("In-Game"),
-            Span::styled("min ", Style::default().fg(Color::DarkGray)),
-            Span::styled(format!("{:.1}s", s.all_ingame[0]), Style::default().fg(Color::Green)),
+            Span::styled("min  ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                format!("{:4.1}s", s.all_ingame[0]),
+                Style::default().fg(Color::Green),
+            ),
             sep(),
             Span::styled("p25 ", Style::default().fg(Color::DarkGray)),
-            Span::raw(format!("{:.1}s", percentile(&s.all_ingame, 0.25))),
+            Span::raw(format!("{:4.1}s", percentile(&s.all_ingame, 0.25))),
             sep(),
             Span::styled("med ", Style::default().fg(Color::DarkGray)),
             Span::styled(
-                format!("{:.1}s", percentile(&s.all_ingame, 0.50)),
+                format!("{:4.1}s", percentile(&s.all_ingame, 0.50)),
                 Style::default().fg(Color::White),
             ),
             sep(),
             Span::styled("p75 ", Style::default().fg(Color::DarkGray)),
-            Span::raw(format!("{:.1}s", percentile(&s.all_ingame, 0.75))),
+            Span::raw(format!("{:4.1}s", percentile(&s.all_ingame, 0.75))),
         ]));
     }
 
@@ -753,18 +773,18 @@ fn draw_bottom_panels(f: &mut Frame, area: Rect, s: &AggregateSummary) {
     if !s.all_clean_loads.is_empty() {
         lines.push(Line::from(vec![
             lbl("Load"),
-            Span::styled("min ", Style::default().fg(Color::DarkGray)),
-            Span::raw(format!("{:.1}s", s.all_clean_loads[0])),
+            Span::styled("min  ", Style::default().fg(Color::DarkGray)),
+            Span::raw(format!("{:4.1}s", s.all_clean_loads[0])),
             sep(),
             Span::styled("p10 ", Style::default().fg(Color::DarkGray)),
             Span::styled(
-                format!("{:.1}s", percentile(&s.all_clean_loads, 0.10)),
+                format!("{:4.1}s", percentile(&s.all_clean_loads, 0.10)),
                 Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
             ),
             sep(),
             Span::styled("med ", Style::default().fg(Color::DarkGray)),
             Span::styled(
-                format!("{:.1}s", percentile(&s.all_clean_loads, 0.50)),
+                format!("{:4.1}s", percentile(&s.all_clean_loads, 0.50)),
                 Style::default().fg(Color::Cyan),
             ),
         ]));

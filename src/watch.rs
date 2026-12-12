@@ -190,7 +190,11 @@ fn draw_kpis(f: &mut Frame, area: Rect, runs: &[LogRun], st: &crate::SessionStat
         ])
         .split(area);
 
-    let runs_val = format!("{}", runs.len());
+    let runs_val = if st.active_s > 0.0 && cols[0].width >= 14 {
+        format!("{} ({})", runs.len(), format_duration(st.active_s.round() as i64))
+    } else {
+        format!("{}", runs.len())
+    };
     let pace_val = match (st.rph > 0.0, st.wall_rph > 0.0) {
         (true, true) => format!("{:.1}/hr ({:.0}w)", st.rph, st.wall_rph),
         (true, false) => format!("{:.1}/hr", st.rph),
@@ -225,7 +229,7 @@ fn draw_kpis(f: &mut Frame, area: Rect, runs: &[LogRun], st: &crate::SessionStat
         _ => ("-".into(), Color::DarkGray),
     };
 
-    f.render_widget(kpi_card(" Runs ", runs_val, Color::White), cols[0]);
+    f.render_widget(kpi_card(" Runs (Dur) ", runs_val, Color::White), cols[0]);
     f.render_widget(kpi_card(" Pace ", pace_val, Color::Cyan), cols[1]);
     f.render_widget(kpi_card(" Med (IQR) ", med_val, Color::White), cols[2]);
     f.render_widget(kpi_card(" Best PB ", best_val, Color::Green), cols[3]);
@@ -350,6 +354,43 @@ fn draw_sparse_x_axis(
     );
 }
 
+const Y_AXIS_W: u16 = 6;
+
+fn fmt_y_tick(sec: f64) -> String {
+    if sec >= 1000.0 {
+        format!("{:>3.0}m ┤", sec / 60.0)
+    } else {
+        format!("{:>3.0}s ┤", sec)
+    }
+}
+
+fn draw_y_axis(f: &mut Frame, area: Rect, max_sec: f64, bar_rows: usize) {
+    let bar_rows = bar_rows.min(area.height as usize);
+    if area.width == 0 || bar_rows == 0 {
+        return;
+    }
+    let mid_row = (bar_rows >= 4).then_some(bar_rows / 2);
+    let last_bar_row = bar_rows - 1;
+    let style = Style::default().fg(Color::DarkGray);
+    let lines: Vec<Line> = (0..area.height as usize)
+        .map(|r| {
+            let txt = if r == 0 {
+                fmt_y_tick(max_sec)
+            } else if Some(r) == mid_row {
+                fmt_y_tick(max_sec / 2.0)
+            } else if r == last_bar_row {
+                "  0s ┤".to_string()
+            } else if r < bar_rows {
+                "     │".to_string()
+            } else {
+                "      ".to_string()
+            };
+            Line::from(Span::styled(txt, style))
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines), area);
+}
+
 fn draw_chart(
     f: &mut Frame,
     area: Rect,
@@ -369,7 +410,14 @@ fn draw_chart(
         .collect();
 
     let inner_w = area.width.saturating_sub(2);
-    let (bar_width, bar_gap, max_bars) = chart_bar_layout(timed.len(), inner_w);
+    let inner_h = area.height.saturating_sub(2);
+    let show_y_axis = inner_w >= 16 && inner_h >= 3 && !timed.is_empty();
+    let chart_w = if show_y_axis {
+        inner_w.saturating_sub(Y_AXIS_W)
+    } else {
+        inner_w
+    };
+    let (bar_width, bar_gap, max_bars) = chart_bar_layout(timed.len(), chart_w);
     let start = timed.len().saturating_sub(max_bars);
     let visible = &timed[start..];
 
@@ -399,7 +447,7 @@ fn draw_chart(
     let use_per_bar_labels = bar_width >= 2 && max_num_digits <= bar_width as usize;
     let show_values = bar_width >= 2;
 
-    let (chart_area, axis_area) = if !use_per_bar_labels && inner.height >= 3 {
+    let (plot_row, axis_row) = if !use_per_bar_labels && inner.height >= 3 {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Min(2), Constraint::Length(1)])
@@ -408,6 +456,21 @@ fn draw_chart(
     } else {
         (inner, None)
     };
+
+    let (y_axis_area, chart_area, x_axis_area) = if show_y_axis {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(Y_AXIS_W), Constraint::Min(1)])
+            .split(plot_row);
+        let x_area = axis_row.map(|ax| Rect::new(cols[1].x, ax.y, cols[1].width, ax.height));
+        (Some(cols[0]), cols[1], x_area)
+    } else {
+        (None, plot_row, axis_row)
+    };
+
+    let raw_max = visible.iter().map(|(_, _, s)| *s).fold(0.0_f64, f64::max);
+    let step = if raw_max > 20.0 { 10.0 } else { 4.0 };
+    let max_sec = ((raw_max / step).ceil() * step).max(8.0);
 
     let bars: Vec<Bar> = visible
         .iter()
@@ -445,15 +508,25 @@ fn draw_chart(
         })
         .collect();
 
+    if let Some(y_area) = y_axis_area {
+        let bar_rows = if use_per_bar_labels {
+            (chart_area.height as usize).saturating_sub(1).max(1)
+        } else {
+            chart_area.height as usize
+        };
+        draw_y_axis(f, y_area, max_sec, bar_rows);
+    }
+
     let chart = BarChart::default()
         .data(BarGroup::default().bars(&bars))
+        .max((max_sec * 10.0).round() as u64)
         .bar_width(bar_width)
         .bar_gap(bar_gap)
         .value_style(Style::default().fg(Color::White).add_modifier(Modifier::BOLD));
 
     f.render_widget(chart, chart_area);
 
-    if let Some(axis) = axis_area {
+    if let Some(axis) = x_axis_area {
         draw_sparse_x_axis(f, axis, visible, bar_width, bar_gap);
     }
 }
