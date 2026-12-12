@@ -165,7 +165,7 @@ pub(crate) fn draw_session(
     f.render_widget(footer, rows[footer_idx]);
 }
 
-fn kpi_card(title: &str, value: String, color: Color) -> Paragraph<'_> {
+pub(crate) fn kpi_card(title: &str, value: String, color: Color) -> Paragraph<'_> {
     Paragraph::new(Line::from(Span::styled(
         value,
         Style::default().fg(color).add_modifier(Modifier::BOLD),

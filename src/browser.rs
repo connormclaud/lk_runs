@@ -13,7 +13,7 @@ use ratatui::{
 };
 
 use crate::{
-    AggregateSummary, DIST_BUCKETS, LogSession, SessionStats, bar, compute_drift, compute_stats,
+    AggregateSummary, DIST_BUCKETS, LogSession, SessionStats, compute_drift, compute_stats,
     format_drift_plain, format_duration, mean, percentile, sparkline, toggle_session_hidden,
     watch::{self, WatchState},
 };
@@ -34,6 +34,7 @@ struct BrowserApp {
     last: Option<usize>,
     summary: AggregateSummary,
     table_state: TableState,
+    status_msg: Option<String>,
     mode: ViewMode,
 }
 
@@ -49,12 +50,10 @@ impl BrowserApp {
             last,
             summary: empty,
             table_state: TableState::default(),
+            status_msg: None,
             mode: ViewMode::List,
         };
         app.rebuild_visible(None);
-        if !app.visible.is_empty() {
-            app.table_state.select(Some(app.visible.len() - 1));
-        }
         app
     }
 
@@ -128,9 +127,18 @@ impl BrowserApp {
         let Some(real_idx) = self.selected_real_idx() else {
             return;
         };
-        if let Ok(true) = toggle_session_hidden(&mut self.sessions[real_idx]) {
-            let keep = self.show_hidden.then_some(real_idx);
-            self.rebuild_visible(keep);
+        match toggle_session_hidden(&mut self.sessions[real_idx]) {
+            Ok(true) => {
+                self.status_msg = None;
+                let keep = self.show_hidden.then_some(real_idx);
+                self.rebuild_visible(keep);
+            }
+            Ok(false) => {
+                self.status_msg = Some("Cannot hide live session".to_string());
+            }
+            Err(e) => {
+                self.status_msg = Some(format!("Hide failed: {e}"));
+            }
         }
     }
 
@@ -212,19 +220,22 @@ fn event_loop(
             }
 
             match app.mode {
-                ViewMode::List => match key.code {
-                    KeyCode::Char('q') | KeyCode::Esc => break,
-                    KeyCode::Up | KeyCode::Char('k') => app.select_delta(-1),
-                    KeyCode::Down | KeyCode::Char('j') => app.select_delta(1),
-                    KeyCode::PageUp => app.select_delta(-10),
-                    KeyCode::PageDown => app.select_delta(10),
-                    KeyCode::Home | KeyCode::Char('g') => app.select_first(),
-                    KeyCode::End | KeyCode::Char('G') => app.select_last(),
-                    KeyCode::Char('h') => app.toggle_hide_selected(),
-                    KeyCode::Char('a') => app.toggle_show_hidden(),
-                    KeyCode::Enter => app.enter_selected(live_log, character),
-                    _ => {}
-                },
+                ViewMode::List => {
+                    app.status_msg = None;
+                    match key.code {
+                        KeyCode::Char('q') | KeyCode::Esc => break,
+                        KeyCode::Up | KeyCode::Char('k') => app.select_delta(-1),
+                        KeyCode::Down | KeyCode::Char('j') => app.select_delta(1),
+                        KeyCode::PageUp => app.select_delta(-10),
+                        KeyCode::PageDown => app.select_delta(10),
+                        KeyCode::Home | KeyCode::Char('g') => app.select_first(),
+                        KeyCode::End | KeyCode::Char('G') => app.select_last(),
+                        KeyCode::Char('h') => app.toggle_hide_selected(),
+                        KeyCode::Char('a') => app.toggle_show_hidden(),
+                        KeyCode::Enter => app.enter_selected(live_log, character),
+                        _ => {}
+                    }
+                }
                 ViewMode::Watch { .. } => match key.code {
                     KeyCode::Esc | KeyCode::Backspace => app.return_to_list(),
                     KeyCode::Char('q') => break,
@@ -263,20 +274,21 @@ fn rcell(text: impl Into<String>) -> Cell<'static> {
 
 fn draw_list(f: &mut Frame, app: &mut BrowserApp, character: Option<&str>) {
     let area = f.area();
-    let show_summary = area.height >= 16;
-    let summary_h = if area.height >= 24 { 10 } else { 8 };
+    let show_bottom = area.height >= 23;
 
-    let constraints = if show_summary {
+    let constraints = if show_bottom {
         vec![
-            Constraint::Min(6),            // Sessions table
-            Constraint::Length(3),         // Time budget bar
-            Constraint::Length(summary_h), // Summary + Distribution
-            Constraint::Length(1),         // Footer
+            Constraint::Length(3), // KPI strip
+            Constraint::Length(3), // Time budget bar
+            Constraint::Min(7),    // Sessions table
+            Constraint::Length(9), // Breakdown + Distribution
+            Constraint::Length(1), // Footer
         ]
     } else {
         vec![
-            Constraint::Min(5),    // Sessions table
+            Constraint::Length(3), // KPI strip
             Constraint::Length(3), // Time budget bar
+            Constraint::Min(5),    // Sessions table
             Constraint::Length(1), // Footer
         ]
     };
@@ -286,10 +298,28 @@ fn draw_list(f: &mut Frame, app: &mut BrowserApp, character: Option<&str>) {
         .constraints(constraints)
         .split(area);
 
+    draw_aggregate_kpis(f, chunks[0], &app.summary);
+    if app.visible.is_empty() {
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(Span::styled(" Time Budget ", Style::default().fg(Color::Gray)));
+        let inner = block.inner(chunks[1]);
+        f.render_widget(block, chunks[1]);
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                "No visible sessions (press 'a' to show hidden)",
+                Style::default().fg(Color::DarkGray),
+            )),
+            inner,
+        );
+    } else {
+        watch::draw_budget(f, chunks[1], &app.summary.budget);
+    }
+
     let hidden_cnt = app.hidden_count();
     draw_sessions_table(
         f,
-        chunks[0],
+        chunks[2],
         &app.sessions,
         &app.stats,
         &app.visible,
@@ -297,13 +327,12 @@ fn draw_list(f: &mut Frame, app: &mut BrowserApp, character: Option<&str>) {
         app.show_hidden,
         &mut app.table_state,
     );
-    watch::draw_budget(f, chunks[1], &app.summary.budget);
 
-    let footer_idx = if show_summary {
-        draw_summary(f, chunks[2], &app.summary);
-        3
+    let footer_idx = if show_bottom {
+        draw_bottom_panels(f, chunks[3], &app.summary);
+        4
     } else {
-        2
+        3
     };
 
     let char_label = character.unwrap_or("all chars");
@@ -317,23 +346,146 @@ fn draw_list(f: &mut Frame, app: &mut BrowserApp, character: Option<&str>) {
     } else {
         "a show all"
     };
-    let footer = Paragraph::new(Line::from(vec![
-        Span::styled(
-            " lk_runs ",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!("{} • {} sessions{}", char_label, app.visible.len(), hidden_info),
-            Style::default().fg(Color::DarkGray),
-        ),
-        Span::styled(
-            format!("   [↑/↓ select • Enter inspect • h hide/unhide • {toggle_hint} • q quit]"),
-            Style::default().fg(Color::Gray),
-        ),
-    ]));
+    let footer = if let Some(msg) = &app.status_msg {
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                " lk_runs ",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(msg.as_str(), Style::default().fg(Color::Yellow)),
+        ]))
+    } else if area.width < 100 {
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                " lk_runs ",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("[↑/↓ • Enter • h hide • {toggle_hint} • q quit]"),
+                Style::default().fg(Color::Gray),
+            ),
+        ]))
+    } else {
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                " lk_runs ",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    "{} • {} sessions{}",
+                    char_label,
+                    app.visible.len(),
+                    hidden_info
+                ),
+                Style::default().fg(Color::DarkGray),
+            ),
+            Span::styled(
+                format!(
+                    "   [↑/↓ select • Enter inspect • h hide/unhide • {toggle_hint} • q quit]"
+                ),
+                Style::default().fg(Color::Gray),
+            ),
+        ]))
+    };
     f.render_widget(footer, chunks[footer_idx]);
+}
+
+fn draw_aggregate_kpis(f: &mut Frame, area: Rect, s: &AggregateSummary) {
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Ratio(1, 6),
+            Constraint::Ratio(1, 6),
+            Constraint::Ratio(1, 6),
+            Constraint::Ratio(1, 6),
+            Constraint::Ratio(1, 6),
+            Constraint::Ratio(1, 6),
+        ])
+        .split(area);
+
+    let runs_val = if s.sessions > 0 {
+        format!("{} ({} sess)", s.total_runs, s.sessions)
+    } else {
+        "-".into()
+    };
+
+    let active_rph = if s.clean_total_s > 0.0 && !s.all_total.is_empty() {
+        Some(s.all_total.len() as f64 / (s.clean_total_s / 3600.0))
+    } else {
+        None
+    };
+    let wall_rph = if s.wall_s > 0.0 && s.total_cycles > 0 {
+        Some(s.total_cycles as f64 / (s.wall_s / 3600.0))
+    } else {
+        None
+    };
+    let pace_val = match (active_rph, wall_rph) {
+        (Some(a), Some(w)) => format!("{a:.1}/hr ({w:.0}w)"),
+        (Some(a), None) => format!("{a:.1}/hr"),
+        (None, Some(w)) => format!("- ({w:.0}w)"),
+        _ => "-".into(),
+    };
+
+    let med_val = if !s.all_total.is_empty() {
+        let m = percentile(&s.all_total, 0.50);
+        let p25 = percentile(&s.all_total, 0.25);
+        let p75 = percentile(&s.all_total, 0.75);
+        format!("{m:.1}s ({p25:.0}-{p75:.0})")
+    } else {
+        "-".into()
+    };
+
+    let best_val = s
+        .all_total
+        .first()
+        .map(|v| format!("{v:.1}s"))
+        .unwrap_or_else(|| "-".into());
+
+    let load_val = if !s.all_clean_loads.is_empty() {
+        let p10 = percentile(&s.all_clean_loads, 0.10);
+        let med = percentile(&s.all_clean_loads, 0.50);
+        format!("{p10:.1}s / {med:.1}s")
+    } else {
+        "-".into()
+    };
+
+    let drift = compute_drift(&s.all_chrono_totals);
+    let afk_pct = (s.budget.total_s > 0.0)
+        .then(|| (100.0 * s.budget.afk_s / s.budget.total_s).clamp(0.0, 100.0));
+    let (drift_val, drift_col) = match (drift, afk_pct) {
+        (Some(d), Some(afk)) => {
+            let c = if d <= -0.3 {
+                Color::Green
+            } else if d >= 0.5 {
+                Color::Yellow
+            } else {
+                Color::Gray
+            };
+            (format!("{d:+.1}s ({afk:.0}%)"), c)
+        }
+        (None, Some(afk)) => (format!("- ({afk:.0}%)"), Color::Gray),
+        _ => ("-".into(), Color::DarkGray),
+    };
+
+    f.render_widget(watch::kpi_card(" Runs ", runs_val, Color::White), cols[0]);
+    f.render_widget(watch::kpi_card(" Pace ", pace_val, Color::Cyan), cols[1]);
+    f.render_widget(watch::kpi_card(" Med (IQR) ", med_val, Color::White), cols[2]);
+    f.render_widget(watch::kpi_card(" Best PB ", best_val, Color::Green), cols[3]);
+    f.render_widget(
+        watch::kpi_card(" Load p10/med ", load_val, Color::Cyan),
+        cols[4],
+    );
+    f.render_widget(
+        watch::kpi_card(" Drift (AFK%) ", drift_val, drift_col),
+        cols[5],
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -456,9 +608,10 @@ fn draw_sessions_table(
         })
         .collect();
 
-    let title = if show_hidden && hidden_cnt > 0 {
-        format!(" Sessions (all, {hidden_cnt} hidden) ")
-    } else if hidden_cnt > 0 {
+    let shown_hidden = visible.iter().filter(|&&i| sessions[i].is_hidden).count();
+    let title = if show_hidden && shown_hidden > 0 {
+        format!(" Sessions (all, {shown_hidden} hidden) ")
+    } else if !show_hidden && hidden_cnt > 0 {
         format!(" Sessions ({hidden_cnt} hidden — press 'a' to show) ")
     } else {
         " Sessions ".to_string()
@@ -497,160 +650,179 @@ fn draw_sessions_table(
     f.render_stateful_widget(table, area, table_state);
 }
 
-fn draw_summary(f: &mut Frame, area: Rect, s: &AggregateSummary) {
-    let show_dist = area.width >= 104 && s.clean_total_s > 0.0;
+fn bucket_color(lo: f64) -> Color {
+    if lo < 20.0 {
+        Color::LightGreen
+    } else if lo < 23.0 {
+        Color::Green
+    } else if lo < 28.0 {
+        Color::Cyan
+    } else if lo < 32.0 {
+        Color::Blue
+    } else if lo < 45.0 {
+        Color::Yellow
+    } else {
+        Color::Magenta
+    }
+}
+
+fn draw_bottom_panels(f: &mut Frame, area: Rect, s: &AggregateSummary) {
+    let show_dist = area.width >= 108 && s.clean_total_s > 0.0;
     let (left_area, right_area) = if show_dist {
         let cols = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
+            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
             .split(area);
         (cols[0], Some(cols[1]))
     } else {
         (area, None)
     };
 
-    let mut lines: Vec<Line> = Vec::new();
-    let wall_pct = if s.wall_s > 0.0 && s.budget.total_s > 0.0 {
-        format!(
-            ", {:.0}% AFK of {} wall",
-            (100.0 * s.budget.afk_s / s.budget.total_s).clamp(0.0, 100.0),
-            format_duration(s.wall_s.round() as i64)
-        )
-    } else {
-        String::new()
-    };
-    let afk_note = if s.total_afk_count > 0 {
-        format!(", {} afk", s.total_afk_count)
-    } else {
-        String::new()
-    };
-    lines.push(Line::from(Span::styled(
-        format!(
-            "{} active / {} total ({} sess, {}{}{})",
-            s.active_cycles,
-            s.total_cycles,
-            s.sessions,
-            format_duration(s.active_s.round() as i64),
-            wall_pct,
-            afk_note
-        ),
-        Style::default().add_modifier(Modifier::BOLD),
-    )));
+    let lbl = |t: &'static str| Span::styled(format!("{t:<9}"), Style::default().fg(Color::DarkGray));
+    let sep = || Span::styled(" • ", Style::default().fg(Color::DarkGray));
 
+    let mut lines: Vec<Line> = Vec::new();
+
+    // Time row
+    let mut time_spans = vec![
+        lbl("Time"),
+        Span::styled(
+            format!("{} active", format_duration(s.active_s.round() as i64)),
+            Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if s.wall_s > 0.0 {
+        time_spans.push(sep());
+        time_spans.push(Span::styled(
+            format!("{} wall", format_duration(s.wall_s.round() as i64)),
+            Style::default().fg(Color::Gray),
+        ));
+    }
+    if s.total_afk_count > 0 {
+        time_spans.push(sep());
+        time_spans.push(Span::styled(
+            format!("{} afk", s.total_afk_count),
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+    lines.push(Line::from(time_spans));
+
+    // Cycle row
     if !s.all_total.is_empty() {
         lines.push(Line::from(vec![
-            Span::styled("Overall  ", Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw("best="),
-            Span::styled(
-                format!("{:.1}s", s.all_total[0]),
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("  med="),
+            lbl("Cycle"),
+            Span::styled("mean ", Style::default().fg(Color::DarkGray)),
+            Span::styled(format!("{:.1}s", mean(&s.all_total)), Style::default().fg(Color::White)),
+            sep(),
+            Span::styled("p25 ", Style::default().fg(Color::DarkGray)),
+            Span::raw(format!("{:.1}s", percentile(&s.all_total, 0.25))),
+            sep(),
+            Span::styled("med ", Style::default().fg(Color::DarkGray)),
             Span::styled(
                 format!("{:.1}s", percentile(&s.all_total, 0.50)),
-                Style::default().add_modifier(Modifier::BOLD),
+                Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
             ),
-            Span::raw(format!(
-                "  mean={:.1}s  p25-p75={:.1}-{:.1}s",
-                mean(&s.all_total),
-                percentile(&s.all_total, 0.25),
-                percentile(&s.all_total, 0.75)
-            )),
+            sep(),
+            Span::styled("p75 ", Style::default().fg(Color::DarkGray)),
+            Span::raw(format!("{:.1}s", percentile(&s.all_total, 0.75))),
         ]));
+    }
 
-        let active_pace = s.all_total.len() as f64 / (s.clean_total_s / 3600.0);
+    // In-Game row
+    if !s.all_ingame.is_empty() {
+        lines.push(Line::from(vec![
+            lbl("In-Game"),
+            Span::styled("min ", Style::default().fg(Color::DarkGray)),
+            Span::styled(format!("{:.1}s", s.all_ingame[0]), Style::default().fg(Color::Green)),
+            sep(),
+            Span::styled("p25 ", Style::default().fg(Color::DarkGray)),
+            Span::raw(format!("{:.1}s", percentile(&s.all_ingame, 0.25))),
+            sep(),
+            Span::styled("med ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                format!("{:.1}s", percentile(&s.all_ingame, 0.50)),
+                Style::default().fg(Color::White),
+            ),
+            sep(),
+            Span::styled("p75 ", Style::default().fg(Color::DarkGray)),
+            Span::raw(format!("{:.1}s", percentile(&s.all_ingame, 0.75))),
+        ]));
+    }
+
+    // Load row
+    if !s.all_clean_loads.is_empty() {
+        lines.push(Line::from(vec![
+            lbl("Load"),
+            Span::styled("min ", Style::default().fg(Color::DarkGray)),
+            Span::raw(format!("{:.1}s", s.all_clean_loads[0])),
+            sep(),
+            Span::styled("p10 ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                format!("{:.1}s", percentile(&s.all_clean_loads, 0.10)),
+                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            ),
+            sep(),
+            Span::styled("med ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                format!("{:.1}s", percentile(&s.all_clean_loads, 0.50)),
+                Style::default().fg(Color::Cyan),
+            ),
+        ]));
+    }
+
+    // Stash row
+    if !s.clean_total.is_empty() && !s.stash_total.is_empty() {
+        lines.push(Line::from(vec![
+            lbl("Stash"),
+            Span::styled(
+                format!("{} clean", s.clean_total.len()),
+                Style::default().fg(Color::Green),
+            ),
+            Span::styled(
+                format!(" ({:.1}s)", percentile(&s.clean_total, 0.50)),
+                Style::default().fg(Color::Gray),
+            ),
+            sep(),
+            Span::styled(
+                format!("{} stash", s.stash_total.len()),
+                Style::default().fg(Color::Magenta),
+            ),
+            Span::styled(
+                format!(" ({:.1}s)", percentile(&s.stash_total, 0.50)),
+                Style::default().fg(Color::Gray),
+            ),
+        ]));
+    }
+
+    // Trend sparkline row
+    if !s.all_chrono_totals.is_empty() {
+        let spark_w = left_area.width.saturating_sub(26).clamp(12, 36) as usize;
         let drift = compute_drift(&s.all_chrono_totals);
         let drift_col = match drift {
             Some(d) if d <= -0.3 => Color::Green,
             Some(d) if d >= 0.5 => Color::Yellow,
             _ => Color::DarkGray,
         };
-        let mut pace_spans = vec![
-            Span::styled("Pace     ", Style::default().add_modifier(Modifier::BOLD)),
+        lines.push(Line::from(vec![
+            lbl("Trend"),
             Span::styled(
-                format!("{active_pace:.1}/hr"),
+                sparkline(&s.all_chrono_totals, spark_w),
                 Style::default().fg(Color::Cyan),
             ),
-        ];
-        if s.wall_s > 0.0 && s.total_cycles > 0 {
-            let wall_pace = s.total_cycles as f64 / (s.wall_s / 3600.0);
-            pace_spans.push(Span::styled(
-                format!(" ({wall_pace:.1}w)"),
-                Style::default().fg(Color::DarkGray),
-            ));
-        }
-        pace_spans.push(Span::raw("  drift="));
-        pace_spans.push(Span::styled(
-            format_drift_plain(drift),
-            Style::default().fg(drift_col),
-        ));
-        pace_spans.push(Span::raw("  "));
-        pace_spans.push(Span::styled(
-            sparkline(&s.all_chrono_totals, 20),
-            Style::default().fg(Color::Blue),
-        ));
-        lines.push(Line::from(pace_spans));
-    }
-
-    if !s.all_clean_loads.is_empty() {
-        lines.push(Line::from(vec![
-            Span::styled("Load     ", Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw("p10="),
-            Span::styled(
-                format!("{:.1}s", percentile(&s.all_clean_loads, 0.10)),
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("  med="),
-            Span::styled(
-                format!("{:.1}s", percentile(&s.all_clean_loads, 0.50)),
-                Style::default().fg(Color::Cyan),
-            ),
-            Span::raw(format!("  min={:.1}s", s.all_clean_loads[0])),
+            Span::raw("  "),
+            Span::styled(format_drift_plain(drift), Style::default().fg(drift_col)),
         ]));
     }
 
-    if !s.all_ingame.is_empty() {
-        lines.push(Line::from(vec![
-            Span::styled("In-Game  ", Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw(format!(
-                "min={:.1}s  p25={:.1}s  med={:.1}s  p75={:.1}s",
-                s.all_ingame[0],
-                percentile(&s.all_ingame, 0.25),
-                percentile(&s.all_ingame, 0.50),
-                percentile(&s.all_ingame, 0.75)
-            )),
-        ]));
-    }
-
-    if !s.clean_total.is_empty() && !s.stash_total.is_empty() {
-        lines.push(Line::from(vec![
-            Span::styled("Stash    ", Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw(format!(
-                "clean={} (med {:.1}s)  stash=",
-                s.clean_total.len(),
-                percentile(&s.clean_total, 0.50)
-            )),
-            Span::styled(
-                s.stash_total.len().to_string(),
-                Style::default().fg(Color::Magenta),
-            ),
-            Span::raw(format!(" (med {:.1}s)", percentile(&s.stash_total, 0.50))),
-        ]));
-    }
-
-    let summary_widget = Paragraph::new(lines).block(
+    let breakdown = Paragraph::new(lines).block(
         Block::default()
             .borders(Borders::ALL)
-            .title(Span::styled(" Summary ", Style::default().fg(Color::Gray))),
+            .title(Span::styled(" Breakdown ", Style::default().fg(Color::Gray))),
     );
-    f.render_widget(summary_widget, left_area);
+    f.render_widget(breakdown, left_area);
 
     if let Some(dist_area) = right_area {
-        let bar_w = dist_area.width.saturating_sub(24).clamp(6, 20) as usize;
+        let bar_w = dist_area.width.saturating_sub(24).clamp(6, 24) as usize;
         let dist_lines: Vec<Line> = DIST_BUCKETS
             .iter()
             .filter_map(|&(lo, hi, label)| {
@@ -659,11 +831,20 @@ fn draw_summary(f: &mut Frame, area: Rect, s: &AggregateSummary) {
                     return None;
                 }
                 let pct = 100.0 * cnt as f64 / s.all_total.len() as f64;
+                let filled = ((pct / 100.0) * bar_w as f64)
+                    .round()
+                    .clamp(0.0, bar_w as f64) as usize;
+                let empty = bar_w.saturating_sub(filled);
                 Some(Line::from(vec![
                     Span::styled(label, Style::default().fg(Color::Gray)),
                     Span::raw(" "),
-                    Span::styled(bar(pct, bar_w), Style::default().fg(Color::Blue)),
-                    Span::raw(format!(" {:>4} ({:4.1}%)", cnt, pct)),
+                    Span::styled("█".repeat(filled), Style::default().fg(bucket_color(lo))),
+                    Span::styled("░".repeat(empty), Style::default().fg(Color::DarkGray)),
+                    Span::styled(format!(" {:>4}", cnt), Style::default().fg(Color::White)),
+                    Span::styled(
+                        format!(" ({:4.1}%)", pct),
+                        Style::default().fg(Color::DarkGray),
+                    ),
                 ]))
             })
             .collect();

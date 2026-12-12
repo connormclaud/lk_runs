@@ -138,6 +138,7 @@ pub(crate) const DIST_BUCKETS: &[(f64, f64, &str)] = &[
 ];
 
 pub(crate) struct AggregateSummary {
+    pub(crate) total_runs: usize,
     pub(crate) active_cycles: usize,
     pub(crate) total_cycles: usize,
     pub(crate) sessions: usize,
@@ -162,11 +163,13 @@ impl AggregateSummary {
         let mut all_ingame: Vec<f64> = Vec::new();
         let mut clean_total: Vec<f64> = Vec::new();
         let mut stash_total: Vec<f64> = Vec::new();
+        let mut total_runs = 0usize;
         let mut total_afk_count = 0usize;
         let mut total_cycles = 0usize;
         let mut wall_s = 0.0_f64;
 
         for (s, st) in sessions.iter().zip(stats.iter()) {
+            total_runs += s.runs.len();
             total_afk_count += st.afk_count;
             total_cycles += s.runs.len().saturating_sub(1);
             wall_s += st.wall_s;
@@ -213,6 +216,7 @@ impl AggregateSummary {
         };
 
         Self {
+            total_runs,
             active_cycles: all_total.len(),
             total_cycles,
             sessions: sessions.len(),
@@ -503,6 +507,9 @@ pub(crate) fn toggle_session_hidden(sess: &mut LogSession) -> Result<bool> {
         os.push(".hidden");
         PathBuf::from(os)
     };
+    if new_path.exists() {
+        anyhow::bail!("target already exists: {}", new_path.display());
+    }
     fs::rename(&sess.source, &new_path).with_context(|| {
         format!(
             "failed renaming {} to {}",
@@ -522,8 +529,10 @@ fn load_log_sessions(
     include_hidden: bool,
 ) -> Result<Vec<LogSession>> {
     let mut paths: Vec<(PathBuf, bool, bool)> = Vec::new();
+    let mut hidden_paths: Vec<(PathBuf, bool, bool)> = Vec::new();
 
-    // Check live log first so it wins deduplication over an archived snapshot.
+    // Check live log first, then visible archives, then hidden archives so
+    // live and visible files always win deduplication over hidden copies.
     if live_log.is_file() {
         paths.push((live_log.to_path_buf(), true, false));
     }
@@ -540,11 +549,12 @@ fn load_log_sessions(
                 if name.ends_with(".txt") {
                     paths.push((path, false, false));
                 } else if include_hidden && name.ends_with(".txt.hidden") {
-                    paths.push((path, false, true));
+                    hidden_paths.push((path, false, true));
                 }
             }
         }
     }
+    paths.extend(hidden_paths);
 
     let fallback_year = Local::now().year();
     let mut sessions: Vec<LogSession> = Vec::new();
@@ -744,7 +754,7 @@ pub(crate) fn sparkline(vals: &[f64], max_len: usize) -> String {
         .collect()
 }
 
-pub(crate) fn bar(pct: f64, width: usize) -> String {
+fn bar(pct: f64, width: usize) -> String {
     let filled = ((pct / 100.0) * width as f64).round().clamp(0.0, width as f64) as usize;
     let mut s = String::with_capacity(width * 3);
     for _ in 0..filled {
