@@ -68,6 +68,10 @@ struct Args {
     /// Print plain-text summary instead of launching the interactive TUI
     #[arg(long)]
     plain: bool,
+
+    /// Include hidden sessions (*.txt.hidden)
+    #[arg(long, short = 'a')]
+    all: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -94,6 +98,7 @@ pub(crate) struct LogSession {
     pub(crate) runs: Vec<LogRun>,
     pub(crate) source: PathBuf,
     pub(crate) is_live: bool,
+    pub(crate) is_hidden: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -477,19 +482,50 @@ pub(crate) fn parse_blz_log_str(
         runs,
         source: PathBuf::new(),
         is_live: false,
+        is_hidden: false,
     })
+}
+
+pub(crate) fn toggle_session_hidden(sess: &mut LogSession) -> Result<bool> {
+    if sess.is_live {
+        return Ok(false);
+    }
+    let new_path = if sess.is_hidden {
+        let Some(name) = sess.source.file_name().and_then(|n| n.to_str()) else {
+            return Ok(false);
+        };
+        let Some(unhidden) = name.strip_suffix(".hidden") else {
+            return Ok(false);
+        };
+        sess.source.with_file_name(unhidden)
+    } else {
+        let mut os = sess.source.as_os_str().to_os_string();
+        os.push(".hidden");
+        PathBuf::from(os)
+    };
+    fs::rename(&sess.source, &new_path).with_context(|| {
+        format!(
+            "failed renaming {} to {}",
+            sess.source.display(),
+            new_path.display()
+        )
+    })?;
+    sess.source = new_path;
+    sess.is_hidden = !sess.is_hidden;
+    Ok(true)
 }
 
 fn load_log_sessions(
     archive_dir: &Path,
     live_log: &Path,
     character: Option<&str>,
+    include_hidden: bool,
 ) -> Result<Vec<LogSession>> {
-    let mut paths: Vec<(PathBuf, bool)> = Vec::new();
+    let mut paths: Vec<(PathBuf, bool, bool)> = Vec::new();
 
     // Check live log first so it wins deduplication over an archived snapshot.
     if live_log.is_file() {
-        paths.push((live_log.to_path_buf(), true));
+        paths.push((live_log.to_path_buf(), true, false));
     }
     if archive_dir.is_dir() {
         for entry in fs::read_dir(archive_dir)
@@ -500,9 +536,12 @@ fn load_log_sessions(
             if path.is_file()
                 && let Some(name) = path.file_name().and_then(|n| n.to_str())
                 && name.starts_with("blz-log")
-                && name.ends_with(".txt")
             {
-                paths.push((path, false));
+                if name.ends_with(".txt") {
+                    paths.push((path, false, false));
+                } else if include_hidden && name.ends_with(".txt.hidden") {
+                    paths.push((path, false, true));
+                }
             }
         }
     }
@@ -511,7 +550,7 @@ fn load_log_sessions(
     let mut sessions: Vec<LogSession> = Vec::new();
     let mut seen_starts: HashSet<NaiveDateTime> = HashSet::new();
 
-    for (path, is_live) in paths {
+    for (path, is_live, is_hidden) in paths {
         let Ok(content) = fs::read_to_string(&path) else {
             continue;
         };
@@ -520,6 +559,7 @@ fn load_log_sessions(
         {
             sess.source = path;
             sess.is_live = is_live;
+            sess.is_hidden = is_hidden;
             sessions.push(sess);
         }
     }
@@ -819,7 +859,8 @@ fn main() -> Result<()> {
     }
 
     let archive_dir = args.log_dir.unwrap_or_else(default_archive_dir);
-    let sessions = load_log_sessions(&archive_dir, &live_log, character)?;
+    let interactive = std::io::stdout().is_terminal() && !args.runs && !args.plain;
+    let sessions = load_log_sessions(&archive_dir, &live_log, character, interactive || args.all)?;
 
     let cutoff_dt = args.days.map(|d| (Local::now() - Duration::days(d)).naive_local());
 
@@ -847,19 +888,19 @@ fn main() -> Result<()> {
         })
         .collect();
 
-    if let Some(n) = args.last
-        && filtered.len() > n
-    {
-        filtered = filtered.split_off(filtered.len() - n);
-    }
-
     if filtered.is_empty() {
         println!("No blz-log sessions matched the given filters.");
         return Ok(());
     }
 
-    if std::io::stdout().is_terminal() && !args.runs && !args.plain {
-        return browser::run(filtered, &live_log, character);
+    if interactive {
+        return browser::run(filtered, &live_log, character, args.all, args.last);
+    }
+
+    if let Some(n) = args.last
+        && filtered.len() > n
+    {
+        filtered = filtered.split_off(filtered.len() - n);
     }
 
     let stats: Vec<SessionStats> = filtered.iter().map(|s| compute_stats(&s.runs)).collect();
@@ -891,6 +932,11 @@ fn main() -> Result<()> {
         } else {
             prev_date = Some(date);
             s.start_dt.format("%Y-%m-%d %H:%M").to_string()
+        };
+        let start_cell = if s.is_hidden {
+            Cell::new(format!("{start_str} [H]")).fg(Color::DarkGrey)
+        } else {
+            Cell::new(start_str)
         };
         let dur_str = format_duration(st.active_s.round() as i64);
 
@@ -938,7 +984,7 @@ fn main() -> Result<()> {
         };
 
         table.add_row(vec![
-            Cell::new(start_str),
+            start_cell,
             rcell(dur_str),
             rcell(s.runs.len().to_string()),
             best_cell,

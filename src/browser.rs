@@ -14,7 +14,7 @@ use ratatui::{
 
 use crate::{
     AggregateSummary, DIST_BUCKETS, LogSession, SessionStats, bar, compute_drift, compute_stats,
-    format_drift_plain, format_duration, mean, percentile, sparkline,
+    format_drift_plain, format_duration, mean, percentile, sparkline, toggle_session_hidden,
     watch::{self, WatchState},
 };
 
@@ -29,57 +29,121 @@ enum ViewMode {
 struct BrowserApp {
     sessions: Vec<LogSession>,
     stats: Vec<SessionStats>,
+    visible: Vec<usize>,
+    show_hidden: bool,
+    last: Option<usize>,
     summary: AggregateSummary,
     table_state: TableState,
     mode: ViewMode,
 }
 
 impl BrowserApp {
-    fn new(sessions: Vec<LogSession>) -> Self {
+    fn new(sessions: Vec<LogSession>, show_hidden: bool, last: Option<usize>) -> Self {
         let stats: Vec<SessionStats> = sessions.iter().map(|s| compute_stats(&s.runs)).collect();
-        let summary = AggregateSummary::from_sessions(&sessions, &stats);
-        let mut table_state = TableState::default();
-        if !sessions.is_empty() {
-            table_state.select(Some(sessions.len() - 1));
-        }
-        Self {
+        let empty = AggregateSummary::from_sessions(&[], &[]);
+        let mut app = Self {
             sessions,
             stats,
-            summary,
-            table_state,
+            visible: Vec::new(),
+            show_hidden,
+            last,
+            summary: empty,
+            table_state: TableState::default(),
             mode: ViewMode::List,
+        };
+        app.rebuild_visible(None);
+        if !app.visible.is_empty() {
+            app.table_state.select(Some(app.visible.len() - 1));
+        }
+        app
+    }
+
+    fn hidden_count(&self) -> usize {
+        self.sessions.iter().filter(|s| s.is_hidden).count()
+    }
+
+    fn rebuild_visible(&mut self, keep_real_idx: Option<usize>) {
+        let prev_row = self.table_state.selected();
+        let mut vis: Vec<usize> = self
+            .sessions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| (self.show_hidden || !s.is_hidden).then_some(i))
+            .collect();
+        if let Some(n) = self.last
+            && vis.len() > n
+        {
+            vis = vis.split_off(vis.len() - n);
+        }
+        self.visible = vis;
+
+        let vis_sessions: Vec<LogSession> =
+            self.visible.iter().map(|&i| self.sessions[i].clone()).collect();
+        let vis_stats: Vec<SessionStats> =
+            self.visible.iter().map(|&i| self.stats[i].clone()).collect();
+        self.summary = AggregateSummary::from_sessions(&vis_sessions, &vis_stats);
+
+        if self.visible.is_empty() {
+            self.table_state.select(None);
+        } else if let Some(real) = keep_real_idx
+            && let Some(pos) = self.visible.iter().position(|&i| i == real)
+        {
+            self.table_state.select(Some(pos));
+        } else if let Some(row) = prev_row {
+            self.table_state
+                .select(Some(row.min(self.visible.len() - 1)));
+        } else {
+            self.table_state.select(Some(self.visible.len() - 1));
         }
     }
 
+    fn selected_real_idx(&self) -> Option<usize> {
+        let row = self.table_state.selected()?;
+        self.visible.get(row).copied()
+    }
+
     fn select_delta(&mut self, delta: isize) {
-        if self.sessions.is_empty() {
+        if self.visible.is_empty() {
             return;
         }
-        let last = self.sessions.len() - 1;
+        let last = self.visible.len() - 1;
         let cur = self.table_state.selected().unwrap_or(last) as isize;
         let next = (cur + delta).clamp(0, last as isize) as usize;
         self.table_state.select(Some(next));
     }
 
     fn select_first(&mut self) {
-        if !self.sessions.is_empty() {
+        if !self.visible.is_empty() {
             self.table_state.select(Some(0));
         }
     }
 
     fn select_last(&mut self) {
-        if !self.sessions.is_empty() {
-            self.table_state.select(Some(self.sessions.len() - 1));
+        if !self.visible.is_empty() {
+            self.table_state.select(Some(self.visible.len() - 1));
         }
     }
 
-    fn enter_selected(&mut self, live_log: &Path, character: Option<&str>) {
-        let Some(idx) = self.table_state.selected() else {
+    fn toggle_hide_selected(&mut self) {
+        let Some(real_idx) = self.selected_real_idx() else {
             return;
         };
-        if idx >= self.sessions.len() {
-            return;
+        if let Ok(true) = toggle_session_hidden(&mut self.sessions[real_idx]) {
+            let keep = self.show_hidden.then_some(real_idx);
+            self.rebuild_visible(keep);
         }
+    }
+
+    fn toggle_show_hidden(&mut self) {
+        let cur = self.selected_real_idx();
+        self.show_hidden = !self.show_hidden;
+        self.rebuild_visible(cur);
+    }
+
+    fn enter_selected(&mut self, live_log: &Path, character: Option<&str>) {
+        let Some(idx) = self.selected_real_idx() else {
+            return;
+        };
         let live = if self.sessions[idx].is_live {
             let mut ws = WatchState::new();
             ws.refresh(live_log, character);
@@ -95,22 +159,29 @@ impl BrowserApp {
             && !ws.runs.is_empty()
             && *idx < self.sessions.len()
         {
-            self.sessions[*idx].runs = ws.runs.clone();
+            let real_idx = *idx;
+            self.sessions[real_idx].runs = ws.runs.clone();
             if let Some(start) = ws.session_start {
-                self.sessions[*idx].start_dt = start;
+                self.sessions[real_idx].start_dt = start;
             }
             if let Some(last) = ws.runs.last() {
-                self.sessions[*idx].end_dt = last.exit_dt;
+                self.sessions[real_idx].end_dt = last.exit_dt;
             }
-            self.stats[*idx] = compute_stats(&self.sessions[*idx].runs);
-            self.summary = AggregateSummary::from_sessions(&self.sessions, &self.stats);
+            self.stats[real_idx] = compute_stats(&self.sessions[real_idx].runs);
+            self.rebuild_visible(Some(real_idx));
         }
         self.mode = ViewMode::List;
     }
 }
 
-pub fn run(sessions: Vec<LogSession>, live_log: &Path, character: Option<&str>) -> Result<()> {
-    let mut app = BrowserApp::new(sessions);
+pub fn run(
+    sessions: Vec<LogSession>,
+    live_log: &Path,
+    character: Option<&str>,
+    show_hidden: bool,
+    last: Option<usize>,
+) -> Result<()> {
+    let mut app = BrowserApp::new(sessions, show_hidden, last);
     let mut terminal = ratatui::init();
     let res = event_loop(&mut terminal, &mut app, live_log, character);
     ratatui::restore();
@@ -149,6 +220,8 @@ fn event_loop(
                     KeyCode::PageDown => app.select_delta(10),
                     KeyCode::Home | KeyCode::Char('g') => app.select_first(),
                     KeyCode::End | KeyCode::Char('G') => app.select_last(),
+                    KeyCode::Char('h') => app.toggle_hide_selected(),
+                    KeyCode::Char('a') => app.toggle_show_hidden(),
                     KeyCode::Enter => app.enter_selected(live_log, character),
                     _ => {}
                 },
@@ -213,7 +286,17 @@ fn draw_list(f: &mut Frame, app: &mut BrowserApp, character: Option<&str>) {
         .constraints(constraints)
         .split(area);
 
-    draw_sessions_table(f, chunks[0], &app.sessions, &app.stats, &mut app.table_state);
+    let hidden_cnt = app.hidden_count();
+    draw_sessions_table(
+        f,
+        chunks[0],
+        &app.sessions,
+        &app.stats,
+        &app.visible,
+        hidden_cnt,
+        app.show_hidden,
+        &mut app.table_state,
+    );
     watch::draw_budget(f, chunks[1], &app.summary.budget);
 
     let footer_idx = if show_summary {
@@ -224,6 +307,16 @@ fn draw_list(f: &mut Frame, app: &mut BrowserApp, character: Option<&str>) {
     };
 
     let char_label = character.unwrap_or("all chars");
+    let hidden_info = if hidden_cnt > 0 {
+        format!(" • {} hidden", hidden_cnt)
+    } else {
+        String::new()
+    };
+    let toggle_hint = if app.show_hidden {
+        "a hide hidden"
+    } else {
+        "a show all"
+    };
     let footer = Paragraph::new(Line::from(vec![
         Span::styled(
             " lk_runs ",
@@ -232,22 +325,26 @@ fn draw_list(f: &mut Frame, app: &mut BrowserApp, character: Option<&str>) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!("{} • {} sessions", char_label, app.sessions.len()),
+            format!("{} • {} sessions{}", char_label, app.visible.len(), hidden_info),
             Style::default().fg(Color::DarkGray),
         ),
         Span::styled(
-            "   [↑/↓ or j/k select • Enter inspect • q / Esc quit]",
+            format!("   [↑/↓ select • Enter inspect • h hide/unhide • {toggle_hint} • q quit]"),
             Style::default().fg(Color::Gray),
         ),
     ]));
     f.render_widget(footer, chunks[footer_idx]);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_sessions_table(
     f: &mut Frame,
     area: Rect,
     sessions: &[LogSession],
     stats: &[SessionStats],
+    visible: &[usize],
+    hidden_cnt: usize,
+    show_hidden: bool,
     table_state: &mut TableState,
 ) {
     let header = Row::new(vec![
@@ -267,10 +364,11 @@ fn draw_sessions_table(
     .style(Style::default().fg(Color::Gray).add_modifier(Modifier::BOLD));
 
     let mut prev_date: Option<NaiveDate> = None;
-    let rows: Vec<Row> = sessions
+    let rows: Vec<Row> = visible
         .iter()
-        .zip(stats.iter())
-        .map(|(s, st)| {
+        .map(|&idx| {
+            let s = &sessions[idx];
+            let st = &stats[idx];
             let date = s.start_dt.date();
             let start_str = if prev_date == Some(date) {
                 format!("           {}", s.start_dt.format("%H:%M"))
@@ -280,6 +378,8 @@ fn draw_sessions_table(
             };
             let start_cell = if s.is_live {
                 Cell::from(format!("{start_str} ●")).style(Style::default().fg(Color::Cyan))
+            } else if s.is_hidden {
+                Cell::from(format!("{start_str} H")).style(Style::default().fg(Color::DarkGray))
             } else {
                 Cell::from(start_str)
             };
@@ -356,6 +456,14 @@ fn draw_sessions_table(
         })
         .collect();
 
+    let title = if show_hidden && hidden_cnt > 0 {
+        format!(" Sessions (all, {hidden_cnt} hidden) ")
+    } else if hidden_cnt > 0 {
+        format!(" Sessions ({hidden_cnt} hidden — press 'a' to show) ")
+    } else {
+        " Sessions ".to_string()
+    };
+
     let table = Table::new(
         rows,
         [
@@ -377,7 +485,7 @@ fn draw_sessions_table(
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .title(Span::styled(" Sessions ", Style::default().fg(Color::Gray))),
+            .title(Span::styled(title, Style::default().fg(Color::Gray))),
     )
     .row_highlight_style(
         Style::default()
@@ -618,6 +726,7 @@ mod tests {
             runs,
             source: PathBuf::from("/tmp/blz-log-test.txt"),
             is_live: false,
+            is_hidden: false,
         }
     }
 
@@ -635,7 +744,7 @@ mod tests {
 
     #[test]
     fn browser_renders_list_and_switches_to_watch_and_back() {
-        let mut app = BrowserApp::new(vec![sample_session()]);
+        let mut app = BrowserApp::new(vec![sample_session()], false, None);
         let live_log = PathBuf::from("/tmp/blz-log.txt");
         let backend = TestBackend::new(140, 32);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -648,6 +757,7 @@ mod tests {
         assert!(list_txt.contains("AFK%"));
         assert!(list_txt.contains("Wall/h"));
         assert!(list_txt.contains("Enter inspect"));
+        assert!(list_txt.contains("h hide/unhide"));
 
         app.enter_selected(&live_log, Some("sork"));
         terminal
@@ -659,5 +769,39 @@ mod tests {
 
         app.return_to_list();
         assert!(matches!(app.mode, ViewMode::List));
+    }
+
+    #[test]
+    fn hide_unhide_and_show_all_renames_file_and_updates_visible() {
+        let dir = std::env::temp_dir().join(format!("lk_runs_hide_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("blz-log-2026-12-12_180000.txt");
+        std::fs::write(&file, "dummy").unwrap();
+
+        let mut sess = sample_session();
+        sess.source = file.clone();
+
+        let mut app = BrowserApp::new(vec![sess], false, None);
+        assert_eq!(app.visible.len(), 1);
+
+        // Hide -> renamed to .hidden and removed from visible list
+        app.toggle_hide_selected();
+        let hidden_file = dir.join("blz-log-2026-12-12_180000.txt.hidden");
+        assert!(!file.exists());
+        assert!(hidden_file.exists());
+        assert_eq!(app.visible.len(), 0);
+        assert_eq!(app.hidden_count(), 1);
+
+        // Show all -> hidden session reappears
+        app.toggle_show_hidden();
+        assert_eq!(app.visible.len(), 1);
+
+        // Unhide -> renamed back to .txt
+        app.toggle_hide_selected();
+        assert!(file.exists());
+        assert!(!hidden_file.exists());
+        assert_eq!(app.hidden_count(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
