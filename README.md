@@ -89,15 +89,24 @@ Before launching D2R, `d2r-launch` copies any existing `blz-log.txt` into `$D2R_
 
 ## Configuration
 
-All paths and character filters can be passed as CLI flags or set via environment variables:
+Settings can be configured via CLI flags, environment variables, or `${XDG_CONFIG_HOME:-~/.config}/lk_runs/config.toml` (CLI flags and env vars take precedence over the config file):
 
-| Flag | Environment Variable | Default |
-| --- | --- | --- |
-| `--char <NAME>` | `D2R_CHAR` | All characters (auto-detected) |
-| `--live-log <PATH>` | `D2R_LOG` | `~/.local/share/Steam/steamapps/common/Diablo II Resurrected/blz-log.txt` |
-| `--log-dir <DIR>` | `D2R_LOG_ARCHIVE_DIR` | `${XDG_DATA_HOME:-$HOME/.local/share}/lk_runs/logs` |
-| `--save-dir <DIR>` | `D2R_SAVE_DIR` | `~/.local/share/Steam/steamapps/compatdata/2536520/pfx/drive_c/users/steamuser/Saved Games/Diablo II Resurrected` |
-| `--no-save-watch` | — | Disabled (save-dir watching enabled by default) |
+```toml
+# ~/.config/lk_runs/config.toml
+char = "sork"
+save_dir = "~/Saved Games/Diablo II Resurrected"
+live_log = "~/.local/share/Steam/steamapps/common/Diablo II Resurrected/blz-log.txt"
+log_dir = "~/.local/share/lk_runs/logs"
+save_watch = true
+```
+
+| Flag | Environment Variable | Config Key | Default |
+| --- | --- | --- | --- |
+| `--char <NAME>` | `D2R_CHAR` | `char` | All characters (auto-detected) |
+| `--live-log <PATH>` | `D2R_LOG` | `live_log` | `~/.local/share/Steam/steamapps/common/Diablo II Resurrected/blz-log.txt` |
+| `--log-dir <DIR>` | `D2R_LOG_ARCHIVE_DIR` | `log_dir` | `${XDG_DATA_HOME:-$HOME/.local/share}/lk_runs/logs` |
+| `--save-dir <DIR>` | `D2R_SAVE_DIR` | `save_dir` | `~/.local/share/Steam/steamapps/compatdata/2536520/pfx/drive_c/users/steamuser/Saved Games/Diablo II Resurrected` |
+| `--no-save-watch` | — | `save_watch = false` | Enabled (`true`) |
 
 On Windows or Battle.net installs, point `--live-log` / `D2R_LOG` to your D2R installation's `blz-log.txt`.
 

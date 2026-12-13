@@ -265,6 +265,87 @@ enum RawEvent {
     ZoneMesh(i64),
 }
 
+fn default_config_path() -> PathBuf {
+    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(xdg).join("lk_runs/config.toml");
+    }
+    let home = env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    home.join(".config/lk_runs/config.toml")
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct FileConfig {
+    char: Option<String>,
+    log_dir: Option<PathBuf>,
+    live_log: Option<PathBuf>,
+    save_dir: Option<PathBuf>,
+    save_watch: Option<bool>,
+}
+
+fn expand_tilde(raw: &str, home: Option<&Path>) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(h) = home
+    {
+        return h.join(rest);
+    }
+    if raw == "~"
+        && let Some(h) = home
+    {
+        return h.to_path_buf();
+    }
+    PathBuf::from(raw)
+}
+
+fn unquote(s: &str) -> &str {
+    let s = s.trim();
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
+fn parse_config_str(content: &str, home: Option<&Path>) -> FileConfig {
+    let mut cfg = FileConfig::default();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((key, val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = unquote(val);
+        if val.is_empty() {
+            continue;
+        }
+        match key {
+            "char" => cfg.char = Some(val.to_string()),
+            "log_dir" => cfg.log_dir = Some(expand_tilde(val, home)),
+            "live_log" => cfg.live_log = Some(expand_tilde(val, home)),
+            "save_dir" => cfg.save_dir = Some(expand_tilde(val, home)),
+            "save_watch" => {
+                if let Ok(b) = val.parse::<bool>() {
+                    cfg.save_watch = Some(b);
+                }
+            }
+            _ => {}
+        }
+    }
+    cfg
+}
+
+fn load_file_config() -> FileConfig {
+    let path = default_config_path();
+    let Ok(content) = fs::read_to_string(path) else {
+        return FileConfig::default();
+    };
+    let home = env::var_os("HOME").map(PathBuf::from);
+    parse_config_str(&content, home.as_deref())
+}
 fn default_live_log_path() -> PathBuf {
     let home = env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
     home.join(".local/share/Steam/steamapps/common/Diablo II Resurrected/blz-log.txt")
@@ -1085,9 +1166,20 @@ fn build_hud_line(
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let live_log = args.live_log.unwrap_or_else(default_live_log_path);
-    let save_dir = (!args.no_save_watch).then(|| args.save_dir.unwrap_or_else(default_save_dir));
-    let character = args.char.as_deref();
+    let cfg = load_file_config();
+
+    let live_log = args
+        .live_log
+        .or(cfg.live_log)
+        .unwrap_or_else(default_live_log_path);
+    let save_watch = !args.no_save_watch && cfg.save_watch.unwrap_or(true);
+    let save_dir = save_watch.then(|| {
+        args.save_dir
+            .or(cfg.save_dir)
+            .unwrap_or_else(default_save_dir)
+    });
+    let char_opt = args.char.or(cfg.char);
+    let character = char_opt.as_deref();
 
     if args.watch {
         return watch::run(&live_log, save_dir.as_deref(), character);
@@ -1101,13 +1193,16 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let archive_dir = args.log_dir.unwrap_or_else(default_archive_dir);
+    let archive_dir = args
+        .log_dir
+        .or(cfg.log_dir)
+        .unwrap_or_else(default_archive_dir);
     let interactive = std::io::stdout().is_terminal() && !args.runs && !args.plain;
     let query = SessionQuery {
         archive_dir,
         live_log,
         save_dir,
-        character: args.char,
+        character: char_opt,
         min_runs: args.min_runs,
         days: args.days,
         since: args.since,
@@ -1677,5 +1772,28 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parses_config_file_with_quotes_and_tilde_expansion() {
+        let raw = r#"
+# lk_runs config
+char = "sork"
+save_dir = "~/SynologyDrive/games/Diablo II Resurrected"
+live_log = '/tmp/blz-log.txt'
+log_dir = ~/custom/logs
+save_watch = false
+unknown_key = ignored
+"#;
+        let home = Path::new("/home/vitali");
+        let cfg = parse_config_str(raw, Some(home));
+        assert_eq!(cfg.char.as_deref(), Some("sork"));
+        assert_eq!(
+            cfg.save_dir,
+            Some(PathBuf::from("/home/vitali/SynologyDrive/games/Diablo II Resurrected"))
+        );
+        assert_eq!(cfg.live_log, Some(PathBuf::from("/tmp/blz-log.txt")));
+        assert_eq!(cfg.log_dir, Some(PathBuf::from("/home/vitali/custom/logs")));
+        assert_eq!(cfg.save_watch, Some(false));
     }
 }
