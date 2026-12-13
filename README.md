@@ -8,12 +8,13 @@ A CLI and live TUI dashboard for analyzing **Diablo II: Resurrected** offline fa
 
 - **Passive log parsing**: Reads D2R's `blz-log.txt` to detect Save & Exit cycles, split **Load** vs **In-Game** time, flag **shared stash** visits, and separate **menu pauses** (>10s) from clean load times.
 - **Session summary & history**: Colored session table with Best, Median, IQR (`p25-p75`), Load (`med(p10)`), In-Game median, Runs/hr, Active %, Drift, Time Budget bar, sparkline trend, and run-time distribution histogram.
-- **Live TUI dashboard (`--watch`)**: Real-time [ratatui](https://ratatui.rs/) dashboard tailing `blz-log.txt` with:
+- **Live TUI dashboard (`--watch`)**: Real-time [ratatui](https://ratatui.rs/) dashboard watching `blz-log.txt` and D2R's save directory via `notify` for instant Save & Exit updates (reconciling load/in-game split once `blz-log.txt` flushes), with:
   - KPI strip (Runs, Pace, Median + IQR, Best PB, Load `p10/med`, Drift + Active %)
   - Time Budget bar (Load / In-Game / Pause split)
   - Adaptive whole-session BarChart
   - 10-run rolling median Braille trend chart
   - Multi-column Latest Runs table (newest first) with `★PB`, `stash`, and `pause` tags
+- **In-game MangoHud overlay (`--hud`)**: Compact plain-text output (`--hud`, `--hud=last`, `--hud=pace`) for MangoHud's `exec=` hook, with instant save-dir probing so runs appear before `blz-log.txt` flushes.
 - **Session archiving (`d2r-launch`)**: Lightweight wrapper script that archives `blz-log.txt` before D2R overwrites it on the next launch.
 
 ## Installation
@@ -59,7 +60,20 @@ lk_runs --runs                   # Print every individual run under each session
 lk_runs --watch
 ```
 
-Press `q`, `Esc`, or `Ctrl-C` to exit.
+Press `q`, `Esc`, or `Ctrl-C` to exit. Pass `--no-save-watch` to rely on `blz-log.txt` only.
+
+### MangoHud in-game overlay (`--hud`)
+
+Print compact live stats directly inside MangoHud using `exec=` (requires `legacy_layout=false`). Add to `~/.config/MangoHud/wine-D2R.conf`:
+
+```ini
+legacy_layout=false
+custom_text=LK
+exec=/home/<user>/.cargo/bin/lk_runs --hud=last
+exec=/home/<user>/.cargo/bin/lk_runs --hud=pace
+```
+
+This fills a 3-column MangoHud row cleanly (`LK | #18 20.2s | 19.0s 183/h`). Use `--hud` with no value for a single combined line (`#18  20.2s (+1.2s)  med 19.0s  183/hr`).
 
 ### Archiving logs across sessions (`d2r-launch`)
 
@@ -82,6 +96,8 @@ All paths and character filters can be passed as CLI flags or set via environmen
 | `--char <NAME>` | `D2R_CHAR` | All characters (auto-detected) |
 | `--live-log <PATH>` | `D2R_LOG` | `~/.local/share/Steam/steamapps/common/Diablo II Resurrected/blz-log.txt` |
 | `--log-dir <DIR>` | `D2R_LOG_ARCHIVE_DIR` | `${XDG_DATA_HOME:-$HOME/.local/share}/lk_runs/logs` |
+| `--save-dir <DIR>` | `D2R_SAVE_DIR` | `~/.local/share/Steam/steamapps/compatdata/2536520/pfx/drive_c/users/steamuser/Saved Games/Diablo II Resurrected` |
+| `--no-save-watch` | — | Disabled (save-dir watching enabled by default) |
 
 On Windows or Battle.net installs, point `--live-log` / `D2R_LOG` to your D2R installation's `blz-log.txt`.
 

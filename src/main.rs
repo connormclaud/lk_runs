@@ -8,7 +8,7 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use chrono::{Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime};
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime};
 use clap::Parser;
 use comfy_table::{
     Attribute, Cell, CellAlignment, Color, Table, presets::UTF8_HORIZONTAL_ONLY,
@@ -72,6 +72,10 @@ struct Args {
     /// Launch live ratatui dashboard tailing blz-log.txt
     #[arg(long)]
     watch: bool,
+
+    /// Print a compact live status for overlays (e.g. MangoHud exec=): full, last, or pace
+    #[arg(long, value_name = "FIELD", num_args = 0..=1, default_missing_value = "full")]
+    hud: Option<String>,
 
     /// Print plain-text summary instead of launching the interactive TUI
     #[arg(long)]
@@ -912,6 +916,173 @@ fn rcell(text: impl Into<String>) -> Cell {
     Cell::new(text.into()).set_alignment(CellAlignment::Right)
 }
 
+const HUD_SAVE_CLUSTER_MS: i64 = 500;
+const HUD_RECONCILE_TOLERANCE_MS: i64 = 2_000;
+
+fn parse_session_header_dt(content: &str, fallback_year: i32) -> Option<NaiveDateTime> {
+    for line in content.lines() {
+        if line.contains("[D2Win/2]") && line.contains("BUILD:") {
+            let year = parse_header_year(line).unwrap_or(fallback_year);
+            if let Some(dt) = parse_line_ts(line, year) {
+                return Some(dt);
+            }
+        }
+    }
+    None
+}
+
+fn file_mtime_local(path: &Path) -> Option<NaiveDateTime> {
+    let mtime = fs::metadata(path).ok()?.modified().ok()?;
+    Some(DateTime::<Local>::from(mtime).naive_local())
+}
+
+fn find_char_save_mtime(save_dir: &Path, character: Option<&str>) -> Option<NaiveDateTime> {
+    if let Some(c) = character
+        && let Some(dt) = file_mtime_local(&save_dir.join(format!("{c}.d2s")))
+    {
+        return Some(dt);
+    }
+    let mut latest: Option<NaiveDateTime> = None;
+    for entry in fs::read_dir(save_dir).ok()?.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some((stem, ext)) = name_str.rsplit_once('.') else {
+            continue;
+        };
+        if stem.is_empty() || !ext.eq_ignore_ascii_case("d2s") {
+            continue;
+        }
+        if character.is_some_and(|c| !stem.eq_ignore_ascii_case(c)) {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata()
+            && let Ok(mtime) = meta.modified()
+        {
+            let dt = DateTime::<Local>::from(mtime).naive_local();
+            if latest.is_none_or(|prev| dt > prev) {
+                latest = Some(dt);
+            }
+        }
+    }
+    latest
+}
+
+fn probe_pending_save_run(
+    save_dir: &Path,
+    character: Option<&str>,
+    last_log_exit: Option<NaiveDateTime>,
+    session_header: Option<NaiveDateTime>,
+) -> Option<LogRun> {
+    let dir = watch::resolve_watch_dir(save_dir)?;
+    let settings_dt = file_mtime_local(&dir.join("Settings.json"))?;
+    let char_dt = find_char_save_mtime(&dir, character)?;
+
+    let settings_ms = settings_dt.and_utc().timestamp_millis();
+    let char_ms = char_dt.and_utc().timestamp_millis();
+    if (settings_ms - char_ms).abs() > HUD_SAVE_CLUSTER_MS {
+        return None;
+    }
+
+    let exit_dt = char_dt.min(settings_dt);
+    let exit_ms = exit_dt.and_utc().timestamp_millis();
+    if let Some(last_exit) = last_log_exit {
+        if exit_ms <= last_exit.and_utc().timestamp_millis() + HUD_RECONCILE_TOLERANCE_MS {
+            return None;
+        }
+    } else if session_header.is_none_or(|hdr| exit_dt < hdr) {
+        return None;
+    }
+
+    let total_ms = last_log_exit.and_then(|pe| {
+        let delta = exit_ms - pe.and_utc().timestamp_millis();
+        (delta > 0).then_some(delta)
+    });
+    let is_town_afk = total_ms.is_some_and(|t| t >= TOWN_AFK_MS);
+    Some(LogRun {
+        exit_dt,
+        total_ms,
+        load_ms: None,
+        ingame_ms: None,
+        has_stash: false,
+        is_menu_afk: false,
+        is_town_afk,
+    })
+}
+
+fn format_hud_line(runs: &[LogRun], field: &str) -> String {
+    let Some(last) = runs.last() else {
+        return match field {
+            "pace" => "-".to_string(),
+            "last" => "waiting".to_string(),
+            _ => "waiting...".to_string(),
+        };
+    };
+    let st = compute_stats(runs);
+
+    match field {
+        "last" => match last.total_ms {
+            Some(ms) => {
+                let tot = format_compact_ms(Some(ms)).trim().to_string();
+                format!("#{} {tot}", runs.len())
+            }
+            None => format!("#{}", runs.len()),
+        },
+        "pace" => match (st.med_s, st.rph > 0.0) {
+            (Some(med), true) => format!("{med:.1}s {:.0}/h", st.rph),
+            (Some(med), false) => format!("{med:.1}s"),
+            (None, _) => "-".to_string(),
+        },
+        _ => {
+            let mut parts = vec![format!("#{}", runs.len())];
+            if let Some(ms) = last.total_ms {
+                let tot = format_compact_ms(Some(ms)).trim().to_string();
+                if last.is_afk() {
+                    parts.push(format!("{tot} afk"));
+                } else if let Some(med) = st.med_s {
+                    let delta = ms as f64 / 1000.0 - med;
+                    parts.push(format!("{tot} ({delta:+.1}s)"));
+                } else {
+                    parts.push(tot);
+                }
+            }
+            if let Some(med) = st.med_s {
+                parts.push(format!("med {med:.1}s"));
+            }
+            if st.rph > 0.0 {
+                parts.push(format!("{:.0}/hr", st.rph));
+            }
+            parts.join("  ")
+        }
+    }
+}
+
+fn build_hud_line(
+    live_log: &Path,
+    save_dir: Option<&Path>,
+    character: Option<&str>,
+    field: &str,
+) -> String {
+    let Ok(content) = fs::read_to_string(live_log) else {
+        return format_hud_line(&[], field);
+    };
+    let fallback_year = Local::now().year();
+    let header_dt = parse_session_header_dt(&content, fallback_year);
+    let mut runs = parse_blz_log_str(&content, character, fallback_year)
+        .map(|s| s.runs)
+        .unwrap_or_default();
+
+    if let Some(dir) = save_dir
+        && let Some(pending) =
+            probe_pending_save_run(dir, character, runs.last().map(|r| r.exit_dt), header_dt)
+    {
+        runs.push(pending);
+    }
+
+    format_hud_line(&runs, field)
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     let live_log = args.live_log.unwrap_or_else(default_live_log_path);
@@ -920,6 +1091,14 @@ fn main() -> Result<()> {
 
     if args.watch {
         return watch::run(&live_log, save_dir.as_deref(), character);
+    }
+
+    if let Some(field) = args.hud.as_deref() {
+        println!(
+            "{}",
+            build_hud_line(&live_log, save_dir.as_deref(), character, field)
+        );
+        return Ok(());
     }
 
     let archive_dir = args.log_dir.unwrap_or_else(default_archive_dir);
@@ -1380,5 +1559,123 @@ mod tests {
         assert_eq!(format_duration(483), "8m");
         assert_eq!(format_duration(7_226), "2h 00m");
         assert_eq!(format_duration(32_232), "8h 57m");
+    }
+
+    #[test]
+    fn formats_hud_line_for_empty_first_normal_and_afk_runs() {
+        assert_eq!(format_hud_line(&[], "full"), "waiting...");
+        assert_eq!(format_hud_line(&[], "last"), "waiting");
+        assert_eq!(format_hud_line(&[], "pace"), "-");
+
+        let base = NaiveDate::from_ymd_opt(2026, 12, 13)
+            .unwrap()
+            .and_hms_opt(19, 0, 0)
+            .unwrap();
+        let r1 = LogRun {
+            exit_dt: base,
+            total_ms: None,
+            load_ms: None,
+            ingame_ms: None,
+            has_stash: false,
+            is_menu_afk: false,
+            is_town_afk: false,
+        };
+        assert_eq!(format_hud_line(std::slice::from_ref(&r1), "full"), "#1");
+        assert_eq!(format_hud_line(std::slice::from_ref(&r1), "last"), "#1");
+        assert_eq!(format_hud_line(std::slice::from_ref(&r1), "pace"), "-");
+
+        let r2 = LogRun {
+            exit_dt: base + Duration::milliseconds(20_000),
+            total_ms: Some(20_000),
+            load_ms: Some(4_000),
+            ingame_ms: Some(16_000),
+            has_stash: false,
+            is_menu_afk: false,
+            is_town_afk: false,
+        };
+        let r3 = LogRun {
+            exit_dt: base + Duration::milliseconds(44_000),
+            total_ms: Some(24_000),
+            load_ms: Some(4_000),
+            ingame_ms: Some(20_000),
+            has_stash: false,
+            is_menu_afk: false,
+            is_town_afk: false,
+        };
+        assert_eq!(
+            format_hud_line(&[r1.clone(), r2.clone(), r3.clone()], "full"),
+            "#3  24.0s (+2.0s)  med 22.0s  164/hr"
+        );
+        assert_eq!(
+            format_hud_line(&[r1.clone(), r2.clone(), r3.clone()], "last"),
+            "#3 24.0s"
+        );
+        assert_eq!(
+            format_hud_line(&[r1.clone(), r2.clone(), r3], "pace"),
+            "22.0s 164/h"
+        );
+
+        let r_afk = LogRun {
+            exit_dt: base + Duration::seconds(200),
+            total_ms: Some(180_000),
+            load_ms: Some(4_000),
+            ingame_ms: Some(176_000),
+            has_stash: false,
+            is_menu_afk: false,
+            is_town_afk: true,
+        };
+        assert_eq!(
+            format_hud_line(&[r1, r2, r_afk], "full"),
+            "#3  3m00s afk  med 20.0s  180/hr"
+        );
+    }
+
+    #[test]
+    fn hud_probes_unflushed_save_dir_and_rejects_stale_saves() {
+        let base = std::env::temp_dir().join(format!("lk_runs_hud_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let save_dir = base.join("saves");
+        fs::create_dir_all(&save_dir).unwrap();
+        let log_path = base.join("blz-log.txt");
+
+        // Write a fresh Save & Exit pair in save_dir (mtime = now).
+        fs::write(save_dir.join("sork.d2s"), b"char").unwrap();
+        fs::write(save_dir.join("Settings.json"), b"{}").unwrap();
+
+        let now = Local::now().naive_local();
+        let prev = now - Duration::seconds(25);
+        let log_with_older_run = format!(
+            "{}  [D2Win/2] [D:\\jenkins\\CommonMain.cpp:354]: BUILD: 95041 -- UTC Time {}\n\
+             {}  [SaveSystem/4] [<>:0]: Mounting sork at c:/path in mode 4\n\
+             {}  [SaveSystem/4] [<>:0]: Mounting Settings at c:/path in mode 4\n",
+            prev.format("%m/%d %H:%M:%S%.3f"),
+            prev.format("%Y-%m-%d %H:%M:%S"),
+            prev.format("%m/%d %H:%M:%S%.3f"),
+            (prev + Duration::milliseconds(30)).format("%m/%d %H:%M:%S%.3f"),
+        );
+        fs::write(&log_path, &log_with_older_run).unwrap();
+
+        // With save_dir enabled, detects unflushed run #2 immediately.
+        let with_save = build_hud_line(&log_path, Some(&save_dir), Some("sork"), "full");
+        assert!(with_save.starts_with("#2  "), "got: {with_save}");
+
+        // With save_dir disabled (--no-save-watch), shows only logged run #1.
+        let without_save = build_hud_line(&log_path, None, Some("sork"), "full");
+        assert_eq!(without_save, "#1");
+
+        // If blz-log.txt already has a newer header and 0 runs (stale saves), don't emit phantom run.
+        let future_hdr = now + Duration::seconds(60);
+        let fresh_log_no_runs = format!(
+            "{}  [D2Win/2] [D:\\jenkins\\CommonMain.cpp:354]: BUILD: 95041 -- UTC Time {}\n",
+            future_hdr.format("%m/%d %H:%M:%S%.3f"),
+            future_hdr.format("%Y-%m-%d %H:%M:%S"),
+        );
+        fs::write(&log_path, fresh_log_no_runs).unwrap();
+        assert_eq!(
+            build_hud_line(&log_path, Some(&save_dir), Some("sork"), "full"),
+            "waiting..."
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
