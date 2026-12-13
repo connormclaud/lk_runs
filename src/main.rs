@@ -15,7 +15,7 @@ use comfy_table::{
 };
 use owo_colors::OwoColorize;
 
-const TOWN_AFK_MS: i64 = 120_000;
+pub(crate) const TOWN_AFK_MS: i64 = 120_000;
 const MENU_AFK_MS: i64 = 10_000;
 const CLUSTER_WINDOW_MS: i64 = 250;
 
@@ -36,6 +36,14 @@ struct Args {
     /// Path to live D2R blz-log.txt
     #[arg(long, env = "D2R_LOG")]
     live_log: Option<PathBuf>,
+
+    /// Path to D2R Saved Games directory (instant Save & Exit detection)
+    #[arg(long, env = "D2R_SAVE_DIR")]
+    save_dir: Option<PathBuf>,
+
+    /// Disable watching the D2R Saved Games directory (use blz-log.txt only)
+    #[arg(long)]
+    no_save_watch: bool,
 
     /// Minimum Save & Exit events per session
     #[arg(long, default_value_t = 1)]
@@ -256,6 +264,11 @@ enum RawEvent {
 fn default_live_log_path() -> PathBuf {
     let home = env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
     home.join(".local/share/Steam/steamapps/common/Diablo II Resurrected/blz-log.txt")
+}
+
+fn default_save_dir() -> PathBuf {
+    let home = env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    home.join(".local/share/Steam/steamapps/compatdata/2536520/pfx/drive_c/users/steamuser/Saved Games/Diablo II Resurrected")
 }
 
 fn default_archive_dir() -> PathBuf {
@@ -525,6 +538,7 @@ pub(crate) fn toggle_session_hidden(sess: &mut LogSession) -> Result<bool> {
 pub(crate) struct SessionQuery {
     pub(crate) archive_dir: PathBuf,
     pub(crate) live_log: PathBuf,
+    pub(crate) save_dir: Option<PathBuf>,
     pub(crate) character: Option<String>,
     pub(crate) min_runs: usize,
     pub(crate) days: Option<i64>,
@@ -901,10 +915,11 @@ fn rcell(text: impl Into<String>) -> Cell {
 fn main() -> Result<()> {
     let args = Args::parse();
     let live_log = args.live_log.unwrap_or_else(default_live_log_path);
+    let save_dir = (!args.no_save_watch).then(|| args.save_dir.unwrap_or_else(default_save_dir));
     let character = args.char.as_deref();
 
     if args.watch {
-        return watch::run(&live_log, character);
+        return watch::run(&live_log, save_dir.as_deref(), character);
     }
 
     let archive_dir = args.log_dir.unwrap_or_else(default_archive_dir);
@@ -912,6 +927,7 @@ fn main() -> Result<()> {
     let query = SessionQuery {
         archive_dir,
         live_log,
+        save_dir,
         character: args.char,
         min_runs: args.min_runs,
         days: args.days,

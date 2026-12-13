@@ -1,9 +1,17 @@
 use std::fs;
-use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc, Mutex,
+    mpsc::{self, Receiver},
+};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
 use chrono::{Datelike, Local, NaiveDateTime};
+use notify::{
+    EventKind, RecommendedWatcher, RecursiveMode, Watcher,
+    event::{ModifyKind, RenameMode},
+};
 use ratatui::{
     Frame,
     crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
@@ -15,14 +23,205 @@ use ratatui::{
 };
 
 use crate::{
-    LogRun, TimeBudget, compute_stats, format_compact_ms, format_duration, parse_blz_log_str,
-    time_budget,
+    LogRun, TOWN_AFK_MS, TimeBudget, compute_stats, format_compact_ms, format_duration,
+    parse_blz_log_str, time_budget,
 };
+
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
+const FALLBACK_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const SAVE_CLUSTER_WINDOW_MS: i64 = 500;
+const RECONCILE_TOLERANCE_MS: i64 = 2_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SaveFileKind {
+    Char,
+    Settings,
+    SharedStash,
+}
+
+fn classify_save_file(file_name: &str, character: Option<&str>) -> Option<SaveFileKind> {
+    if file_name.eq_ignore_ascii_case("Settings.json") {
+        return Some(SaveFileKind::Settings);
+    }
+    let (stem, ext) = file_name.rsplit_once('.')?;
+    if stem.is_empty() {
+        return None;
+    }
+    if ext.eq_ignore_ascii_case("d2i") {
+        return stem
+            .to_ascii_lowercase()
+            .contains("sharedstash")
+            .then_some(SaveFileKind::SharedStash);
+    }
+    if ext.eq_ignore_ascii_case("d2s") && character.is_none_or(|c| stem.eq_ignore_ascii_case(c)) {
+        return Some(SaveFileKind::Char);
+    }
+    None
+}
+
+#[derive(Clone, Debug)]
+enum WatchEvent {
+    LogChanged,
+    SaveFile(SaveFileKind, NaiveDateTime),
+}
+
+pub(crate) fn resolve_watch_dir(dir: &Path) -> Option<PathBuf> {
+    let target = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    target.is_dir().then_some(target)
+}
+
+pub(crate) struct LiveWatcher {
+    watcher: RecommendedWatcher,
+    rx: Receiver<WatchEvent>,
+    live_parent: Option<PathBuf>,
+    watching_live: bool,
+    save_dir: Option<PathBuf>,
+    watched_save_dir: Arc<Mutex<Option<PathBuf>>>,
+    watching_save: bool,
+}
+
+impl LiveWatcher {
+    pub(crate) fn new(
+        live_log: Option<&Path>,
+        save_dir: Option<&Path>,
+        character: Option<&str>,
+    ) -> Option<Self> {
+        let (tx, rx) = mpsc::channel();
+        let live_name = live_log.and_then(|p| p.file_name()).map(|n| n.to_os_string());
+        let char_filter = character.map(str::to_string);
+        let watched_save_dir: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+        let cb_save_dir = Arc::clone(&watched_save_dir);
+
+        let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            let Ok(ev) = res else {
+                let _ = tx.send(WatchEvent::LogChanged);
+                return;
+            };
+            if matches!(ev.kind, EventKind::Access(_)) {
+                return;
+            }
+            if ev.paths.is_empty() {
+                let _ = tx.send(WatchEvent::LogChanged);
+                return;
+            }
+            let is_save_write = matches!(
+                ev.kind,
+                EventKind::Create(_)
+                    | EventKind::Modify(
+                        ModifyKind::Data(_)
+                            | ModifyKind::Any
+                            | ModifyKind::Name(
+                                RenameMode::To | RenameMode::Both | RenameMode::Any
+                            )
+                    )
+                    | EventKind::Any
+            );
+            let active_save_dir = cb_save_dir.lock().ok().and_then(|g| g.clone());
+            let now = Local::now().naive_local();
+            for p in &ev.paths {
+                let Some(name) = p.file_name() else {
+                    continue;
+                };
+                if live_name.as_deref() == Some(name) {
+                    let _ = tx.send(WatchEvent::LogChanged);
+                } else if is_save_write
+                    && let Some(ref sdir) = active_save_dir
+                    && p.parent() == Some(sdir.as_path())
+                    && let Some(name_str) = name.to_str()
+                    && let Some(kind) = classify_save_file(name_str, char_filter.as_deref())
+                {
+                    let _ = tx.send(WatchEvent::SaveFile(kind, now));
+                }
+            }
+        })
+        .ok()?;
+
+        let live_parent = live_log.map(|p| {
+            p.parent()
+                .filter(|d| !d.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf()
+        });
+        let watching_live = live_parent
+            .as_deref()
+            .and_then(resolve_watch_dir)
+            .is_some_and(|dir| watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok());
+
+        let save_dir_buf = save_dir.map(Path::to_path_buf);
+        let mut watching_save = false;
+        if let Some(dir) = save_dir_buf.as_deref().and_then(resolve_watch_dir)
+            && watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok()
+        {
+            if let Ok(mut g) = watched_save_dir.lock() {
+                *g = Some(dir);
+            }
+            watching_save = true;
+        }
+
+        Some(Self {
+            watcher,
+            rx,
+            live_parent,
+            watching_live,
+            save_dir: save_dir_buf,
+            watched_save_dir,
+            watching_save,
+        })
+    }
+
+    pub(crate) fn take_events(&mut self) -> (bool, Vec<(SaveFileKind, NaiveDateTime)>) {
+        let mut log_changed = false;
+        let mut save_events = Vec::new();
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                WatchEvent::LogChanged => log_changed = true,
+                WatchEvent::SaveFile(kind, dt) => save_events.push((kind, dt)),
+            }
+        }
+        if !self.watching_live
+            && let Some(dir) = self.live_parent.as_deref().and_then(resolve_watch_dir)
+            && self
+                .watcher
+                .watch(&dir, RecursiveMode::NonRecursive)
+                .is_ok()
+        {
+            self.watching_live = true;
+            log_changed = true;
+        }
+        if !self.watching_save
+            && let Some(dir) = self.save_dir.as_deref().and_then(resolve_watch_dir)
+            && self
+                .watcher
+                .watch(&dir, RecursiveMode::NonRecursive)
+                .is_ok()
+        {
+            if let Ok(mut g) = self.watched_save_dir.lock() {
+                *g = Some(dir);
+            }
+            self.watching_save = true;
+        }
+        (log_changed, save_events)
+    }
+}
+
+struct PendingSaveCluster {
+    start_dt: NaiveDateTime,
+    start_ms: i64,
+    end_ms: i64,
+    has_char: bool,
+    has_settings: bool,
+    has_shared_stash: bool,
+    emitted: bool,
+}
 
 pub(crate) struct WatchState {
     pub(crate) session_start: Option<NaiveDateTime>,
     pub(crate) runs: Vec<LogRun>,
+    log_runs: Vec<LogRun>,
+    pending_runs: Vec<LogRun>,
     last_stamp: Option<(u64, Option<SystemTime>)>,
+    active_cluster: Option<PendingSaveCluster>,
+    mid_stash_since_exit: bool,
 }
 
 impl WatchState {
@@ -30,47 +229,155 @@ impl WatchState {
         Self {
             session_start: None,
             runs: Vec::new(),
+            log_runs: Vec::new(),
+            pending_runs: Vec::new(),
             last_stamp: None,
+            active_cluster: None,
+            mid_stash_since_exit: false,
         }
     }
 
-    pub(crate) fn refresh(&mut self, live_log: &Path, character: Option<&str>) {
+    fn rebuild_runs(&mut self) {
+        self.runs.clear();
+        self.runs.reserve(self.log_runs.len() + self.pending_runs.len());
+        self.runs.extend(self.log_runs.iter().cloned());
+        self.runs.extend(self.pending_runs.iter().cloned());
+    }
+
+    fn clear_all(&mut self) {
+        self.session_start = None;
+        self.runs.clear();
+        self.log_runs.clear();
+        self.pending_runs.clear();
+        self.active_cluster = None;
+        self.mid_stash_since_exit = false;
+    }
+
+    pub(crate) fn record_save_event(&mut self, kind: SaveFileKind, dt: NaiveDateTime) -> bool {
+        let ms = dt.and_utc().timestamp_millis();
+
+        if let Some(prev) = &self.active_cluster
+            && ms - prev.end_ms > SAVE_CLUSTER_WINDOW_MS
+        {
+            if !prev.emitted && prev.has_shared_stash {
+                self.mid_stash_since_exit = true;
+            }
+            self.active_cluster = None;
+        }
+
+        let cluster = self.active_cluster.get_or_insert(PendingSaveCluster {
+            start_dt: dt,
+            start_ms: ms,
+            end_ms: ms,
+            has_char: false,
+            has_settings: false,
+            has_shared_stash: false,
+            emitted: false,
+        });
+        if ms > cluster.end_ms {
+            cluster.end_ms = ms;
+        }
+        match kind {
+            SaveFileKind::Char => cluster.has_char = true,
+            SaveFileKind::Settings => cluster.has_settings = true,
+            SaveFileKind::SharedStash => cluster.has_shared_stash = true,
+        }
+
+        if !cluster.has_char || !cluster.has_settings || cluster.emitted {
+            return false;
+        }
+
+        cluster.emitted = true;
+        let exit_dt = cluster.start_dt;
+        let exit_ms = cluster.start_ms;
+
+        if let Some(last_log) = self.log_runs.last()
+            && exit_ms <= last_log.exit_dt.and_utc().timestamp_millis() + RECONCILE_TOLERANCE_MS
+        {
+            self.mid_stash_since_exit = false;
+            return false;
+        }
+
+        let prev_exit_ms = self
+            .pending_runs
+            .last()
+            .or(self.log_runs.last())
+            .map(|r| r.exit_dt.and_utc().timestamp_millis());
+        let total_ms = prev_exit_ms.and_then(|pe| {
+            let delta = exit_ms - pe;
+            (delta > 0).then_some(delta)
+        });
+        let is_town_afk = total_ms.is_some_and(|t| t >= TOWN_AFK_MS);
+
+        self.pending_runs.push(LogRun {
+            exit_dt,
+            total_ms,
+            load_ms: None,
+            ingame_ms: None,
+            has_stash: self.mid_stash_since_exit,
+            is_menu_afk: false,
+            is_town_afk,
+        });
+        self.mid_stash_since_exit = false;
+        if self.session_start.is_none() {
+            self.session_start = Some(exit_dt);
+        }
+        self.rebuild_runs();
+        true
+    }
+
+    pub(crate) fn refresh(&mut self, live_log: &Path, character: Option<&str>) -> bool {
         let Ok(meta) = fs::metadata(live_log) else {
             if self.last_stamp.is_some() {
-                self.session_start = None;
-                self.runs.clear();
+                self.clear_all();
                 self.last_stamp = None;
+                return true;
             }
-            return;
+            return false;
         };
         let len = meta.len();
         let stamp = (len, meta.modified().ok());
         if self.last_stamp == Some(stamp) {
-            return;
+            return false;
         }
         let truncated = self.last_stamp.is_some_and(|(prev_len, _)| len < prev_len);
 
         let Ok(content) = fs::read_to_string(live_log) else {
-            return;
+            return false;
         };
         self.last_stamp = Some(stamp);
         let fallback_year = Local::now().year();
         if let Some(sess) = parse_blz_log_str(&content, character, fallback_year) {
+            let session_changed = truncated
+                || self
+                    .log_runs
+                    .first()
+                    .is_some_and(|first| first.exit_dt != sess.start_dt);
             self.session_start = Some(sess.start_dt);
-            self.runs = sess.runs;
-        } else if truncated {
-            self.session_start = None;
-            self.runs.clear();
+            self.log_runs = sess.runs;
+            if session_changed {
+                self.pending_runs.clear();
+                self.active_cluster = None;
+                self.mid_stash_since_exit = false;
+            } else if let Some(last_log) = self.log_runs.last() {
+                let cutoff = last_log.exit_dt.and_utc().timestamp_millis() + RECONCILE_TOLERANCE_MS;
+                self.pending_runs
+                    .retain(|r| r.exit_dt.and_utc().timestamp_millis() > cutoff);
+            }
+            self.rebuild_runs();
+        } else if truncated || !self.log_runs.is_empty() {
+            self.clear_all();
         }
+        true
     }
 }
 
-pub fn run(live_log: &Path, character: Option<&str>) -> Result<()> {
+pub fn run(live_log: &Path, save_dir: Option<&Path>, character: Option<&str>) -> Result<()> {
     let mut state = WatchState::new();
     state.refresh(live_log, character);
 
     let mut terminal = ratatui::init();
-    let res = event_loop(&mut terminal, &mut state, live_log, character);
+    let res = event_loop(&mut terminal, &mut state, live_log, save_dir, character);
     ratatui::restore();
     res
 }
@@ -79,21 +386,47 @@ fn event_loop(
     terminal: &mut ratatui::DefaultTerminal,
     state: &mut WatchState,
     live_log: &Path,
+    save_dir: Option<&Path>,
     character: Option<&str>,
 ) -> Result<()> {
-    loop {
-        state.refresh(live_log, character);
-        terminal.draw(|f| draw(f, state, live_log, character))?;
+    let mut watcher = LiveWatcher::new(Some(live_log), save_dir, character);
+    let mut last_fallback_poll = Instant::now();
+    let mut dirty = true;
 
-        if event::poll(Duration::from_millis(250))?
-            && let Event::Key(key) = event::read()?
-            && key.kind == KeyEventKind::Press
-        {
-            let quit = matches!(key.code, KeyCode::Char('q') | KeyCode::Esc)
-                || (key.code == KeyCode::Char('c')
-                    && key.modifiers.contains(KeyModifiers::CONTROL));
-            if quit {
-                break;
+    loop {
+        if let Some(w) = watcher.as_mut() {
+            let (log_changed, save_events) = w.take_events();
+            if log_changed {
+                dirty |= state.refresh(live_log, character);
+            }
+            for (kind, dt) in save_events {
+                dirty |= state.record_save_event(kind, dt);
+            }
+        }
+        if last_fallback_poll.elapsed() >= FALLBACK_POLL_INTERVAL {
+            last_fallback_poll = Instant::now();
+            dirty |= state.refresh(live_log, character);
+        }
+
+        if dirty {
+            terminal.draw(|f| draw(f, state, live_log, character))?;
+            dirty = false;
+        }
+
+        if event::poll(POLL_INTERVAL)? {
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    let quit = matches!(key.code, KeyCode::Char('q') | KeyCode::Esc)
+                        || (key.code == KeyCode::Char('c')
+                            && key.modifiers.contains(KeyModifiers::CONTROL));
+                    if quit {
+                        break;
+                    }
+                }
+                Event::Resize(_, _) => {
+                    dirty = true;
+                }
+                _ => {}
             }
         }
     }
@@ -955,5 +1288,181 @@ mod tests {
         assert!(lines[0].contains("Rolling Median (10-run) — now "));
         assert!(lines[lines.len() - 2].contains("#1"));
         assert!(lines[lines.len() - 2].contains("#86"));
+    }
+
+    #[test]
+    fn classifies_save_dir_files() {
+        assert_eq!(classify_save_file("sork.d2s", Some("sork")), Some(SaveFileKind::Char));
+        assert_eq!(classify_save_file("SORK.D2S", Some("sork")), Some(SaveFileKind::Char));
+        assert_eq!(classify_save_file("mule.d2s", Some("sork")), None);
+        assert_eq!(classify_save_file("mule.d2s", None), Some(SaveFileKind::Char));
+        assert_eq!(
+            classify_save_file("Settings.json", Some("sork")),
+            Some(SaveFileKind::Settings)
+        );
+        assert_eq!(
+            classify_save_file("ModernSharedStashSoftCoreV2.d2i", Some("sork")),
+            Some(SaveFileKind::SharedStash)
+        );
+        assert_eq!(classify_save_file("sork.ctl", Some("sork")), None);
+        assert_eq!(classify_save_file("sork.ma2", Some("sork")), None);
+        assert_eq!(classify_save_file("AchievementTracker.json", Some("sork")), None);
+        // Multi-byte UTF-8 filenames and bare extensions must not panic.
+        assert_eq!(classify_save_file("aééx", Some("sork")), None);
+        assert_eq!(classify_save_file("aé.d2s", None), Some(SaveFileKind::Char));
+        assert_eq!(classify_save_file(".d2s", None), None);
+    }
+
+    #[test]
+    fn save_events_emit_provisional_run_and_reconcile_with_log() {
+        let dir =
+            std::env::temp_dir().join(format!("lk_runs_reconcile_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("blz-log.txt");
+
+        let log_r1 = "\
+12/13 18:58:00.000  [D2Win/2] [D:\\jenkins\\CommonMain.cpp:354]: BUILD: 95041 -- UTC Time 2026-12-13 17:58:00
+12/13 18:58:25.067  [SaveSystem/4] [<>:0]: Mounting sork at c:/path in mode 4
+12/13 18:58:25.107  [SaveSystem/4] [<>:0]: Mounting Settings at c:/path in mode 4
+";
+        fs::write(&log_path, log_r1).unwrap();
+
+        let mut ws = WatchState::new();
+        ws.refresh(&log_path, Some("sork"));
+        assert_eq!(ws.runs.len(), 1);
+
+        let dt = |sec, ms| {
+            NaiveDate::from_ymd_opt(2026, 12, 13)
+                .unwrap()
+                .and_hms_milli_opt(18, 58, sec, ms)
+                .unwrap()
+        };
+
+        // Enter-game auto-save (no Settings.json) does not emit a run.
+        assert!(!ws.record_save_event(SaveFileKind::Char, dt(30, 500)));
+        assert_eq!(ws.runs.len(), 1);
+
+        // Mid-run stash save (separate cluster) marks has_stash for next exit.
+        assert!(!ws.record_save_event(SaveFileKind::SharedStash, dt(45, 0)));
+        assert_eq!(ws.runs.len(), 1);
+
+        // Save & Exit burst: Char + SharedStash + Settings -> emits provisional run #2.
+        assert!(!ws.record_save_event(SaveFileKind::Char, dt(54, 601)));
+        assert!(!ws.record_save_event(SaveFileKind::SharedStash, dt(54, 601)));
+        assert!(ws.record_save_event(SaveFileKind::Settings, dt(54, 638)));
+        // Duplicate Settings modify in same cluster does not emit again.
+        assert!(!ws.record_save_event(SaveFileKind::Settings, dt(54, 645)));
+
+        assert_eq!(ws.runs.len(), 2);
+        let p = &ws.runs[1];
+        assert_eq!(p.total_ms, Some(29_534));
+        assert_eq!(p.load_ms, None);
+        assert_eq!(p.ingame_ms, None);
+        assert!(p.has_stash);
+
+        // Now blz-log.txt flushes with deer_shrine + run #2 -> replaces provisional run seamlessly.
+        let log_r2 = format!(
+            "{log_r1}\
+12/13 18:58:29.550  [Render/4] [<>:0]: Mesh vertex format is invalid. Filename: 'deer_shrine'
+12/13 18:58:45.000  [SaveSystem/4] [<>:0]: Mounting ModernSharedStashSoftCoreV2 at c:/path in mode 4
+12/13 18:58:54.601  [SaveSystem/4] [<>:0]: Mounting sork at c:/path in mode 4
+12/13 18:58:54.638  [SaveSystem/4] [<>:0]: Mounting Settings at c:/path in mode 4
+"
+        );
+        fs::write(&log_path, log_r2).unwrap();
+        ws.refresh(&log_path, Some("sork"));
+
+        assert_eq!(ws.runs.len(), 2);
+        let r2 = &ws.runs[1];
+        assert_eq!(r2.total_ms, Some(29_534));
+        assert_eq!(r2.load_ms, Some(4_483));
+        assert_eq!(r2.ingame_ms, Some(25_051));
+        assert!(r2.has_stash);
+
+        // Late save event for the already-logged run is ignored.
+        assert!(!ws.record_save_event(SaveFileKind::Char, dt(55, 500)));
+        assert!(!ws.record_save_event(SaveFileKind::Settings, dt(55, 520)));
+        assert_eq!(ws.runs.len(), 2);
+
+        // New D2R launch overwrites log with >= prev_len startup lines (0 runs) -> clears session.
+        let startup_only = format!(
+            "12/13 20:00:00.000  [D2Win/2] [D:\\jenkins\\CommonMain.cpp:354]: BUILD: 95041 -- UTC Time 2026-12-13 19:00:00\n{}",
+            "12/13 20:00:00.100  [Info/4] [<>:0]: startup noise line padding\n".repeat(20)
+        );
+        fs::write(&log_path, startup_only).unwrap();
+        assert!(ws.refresh(&log_path, Some("sork")));
+        assert!(ws.runs.is_empty());
+        assert!(ws.session_start.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_watcher_notifies_on_log_and_symlinked_save_dir() {
+        let base = std::env::temp_dir().join(format!("lk_runs_notify_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let log_dir = base.join("game");
+        let real_save_dir = base.join("real_saves");
+        let link_save_dir = base.join("save_link");
+        fs::create_dir_all(&log_dir).unwrap();
+        fs::create_dir_all(&real_save_dir).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_save_dir, &link_save_dir).unwrap();
+        #[cfg(not(unix))]
+        let link_save_dir = real_save_dir.clone();
+
+        let log_path = log_dir.join("blz-log.txt");
+        let mut watcher = LiveWatcher::new(Some(&log_path), Some(&link_save_dir), Some("sork"))
+            .expect("watcher");
+
+        fs::write(&log_path, "line 1\n").unwrap();
+        fs::write(real_save_dir.join("sork.d2s"), b"char").unwrap();
+        fs::write(real_save_dir.join("Settings.json"), b"{}").unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_log = false;
+        let mut saw_char = false;
+        let mut saw_settings = false;
+        while Instant::now() < deadline && !(saw_log && saw_char && saw_settings) {
+            let (log_changed, save_events) = watcher.take_events();
+            saw_log |= log_changed;
+            for (kind, _) in save_events {
+                match kind {
+                    SaveFileKind::Char => saw_char = true,
+                    SaveFileKind::Settings => saw_settings = true,
+                    SaveFileKind::SharedStash => {}
+                }
+            }
+            if !(saw_log && saw_char && saw_settings) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        assert!(saw_log, "expected log change notification");
+        assert!(saw_char, "expected sork.d2s notification via symlinked save dir");
+        assert!(saw_settings, "expected Settings.json notification via symlinked save dir");
+
+        // With save_dir disabled (None), save-like files in live_log's dir must not emit SaveFile.
+        let mut log_only = LiveWatcher::new(Some(&log_path), None, Some("sork")).expect("watcher");
+        let _ = log_only.take_events();
+        fs::write(log_dir.join("sork.d2s"), b"char").unwrap();
+        fs::write(log_dir.join("Settings.json"), b"{}").unwrap();
+        fs::write(&log_path, "line 2\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_log2 = false;
+        let mut saw_save_leak = false;
+        while Instant::now() < deadline && !saw_log2 {
+            let (lc, se) = log_only.take_events();
+            saw_log2 |= lc;
+            saw_save_leak |= !se.is_empty();
+            if !saw_log2 {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        assert!(saw_log2, "expected log notification with save_dir=None");
+        assert!(!saw_save_leak, "save_dir=None must not emit SaveFile events");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

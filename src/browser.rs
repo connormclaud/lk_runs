@@ -20,7 +20,7 @@ use crate::{
     AggregateSummary, DIST_BUCKETS, LogSession, SessionQuery, SessionStats, compute_drift,
     compute_stats, format_drift_plain, format_duration, mean, percentile, sparkline,
     toggle_session_hidden,
-    watch::{self, WatchState},
+    watch::{self, LiveWatcher, WatchState},
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -72,14 +72,10 @@ impl SourceWatcher {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
-        let watching_live = live_parent.is_dir()
-            && watcher
-                .watch(&live_parent, RecursiveMode::NonRecursive)
-                .is_ok();
-        let watching_archive = archive_dir.is_dir()
-            && watcher
-                .watch(archive_dir, RecursiveMode::NonRecursive)
-                .is_ok();
+        let watching_live = watch::resolve_watch_dir(&live_parent)
+            .is_some_and(|dir| watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok());
+        let watching_archive = watch::resolve_watch_dir(archive_dir)
+            .is_some_and(|dir| watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok());
 
         Some(Self {
             _watcher: watcher,
@@ -96,19 +92,23 @@ impl SourceWatcher {
         while self.rx.try_recv().is_ok() {
             changed = true;
         }
-        if !self.watching_live && self.live_parent.is_dir() {
+        if !self.watching_live
+            && let Some(dir) = watch::resolve_watch_dir(&self.live_parent)
+        {
             self.watching_live = self
                 ._watcher
-                .watch(&self.live_parent, RecursiveMode::NonRecursive)
+                .watch(&dir, RecursiveMode::NonRecursive)
                 .is_ok();
             if self.watching_live {
                 changed = true;
             }
         }
-        if !self.watching_archive && self.archive_dir.is_dir() {
+        if !self.watching_archive
+            && let Some(dir) = watch::resolve_watch_dir(&self.archive_dir)
+        {
             self.watching_archive = self
                 ._watcher
-                .watch(&self.archive_dir, RecursiveMode::NonRecursive)
+                .watch(&dir, RecursiveMode::NonRecursive)
                 .is_ok();
             if self.watching_archive {
                 changed = true;
@@ -188,7 +188,8 @@ enum ViewMode {
     List,
     Watch {
         idx: usize,
-        live: Option<WatchState>,
+        live: Option<Box<WatchState>>,
+        save_watcher: Option<Box<LiveWatcher>>,
     },
 }
 
@@ -363,18 +364,30 @@ impl BrowserApp {
         self.rebuild_visible(cur);
     }
 
-    fn enter_selected(&mut self, live_log: &Path, character: Option<&str>) {
+    fn enter_selected(
+        &mut self,
+        live_log: &Path,
+        save_dir: Option<&Path>,
+        character: Option<&str>,
+    ) {
         let Some(idx) = self.selected_real_idx() else {
             return;
         };
-        let live = if self.sessions[idx].is_live {
+        let (live, save_watcher) = if self.sessions[idx].is_live {
             let mut ws = WatchState::new();
             ws.refresh(live_log, character);
-            Some(ws)
+            let sw = save_dir
+                .and_then(|dir| LiveWatcher::new(None, Some(dir), character))
+                .map(Box::new);
+            (Some(Box::new(ws)), sw)
         } else {
-            None
+            (None, None)
         };
-        self.mode = ViewMode::Watch { idx, live };
+        self.mode = ViewMode::Watch {
+            idx,
+            live,
+            save_watcher,
+        };
     }
 
     fn return_to_list(&mut self, query: &SessionQuery) {
@@ -410,23 +423,30 @@ fn event_loop(
     let mut last_fallback_poll = Instant::now();
 
     loop {
-        let fs_changed = match watcher.as_mut() {
-            Some(w) => w.take_changed(),
-            None if last_fallback_poll.elapsed() >= FALLBACK_POLL_INTERVAL => {
-                last_fallback_poll = Instant::now();
-                true
-            }
-            None => false,
-        };
+        let mut fs_changed = watcher.as_mut().is_some_and(SourceWatcher::take_changed);
+        if last_fallback_poll.elapsed() >= FALLBACK_POLL_INTERVAL {
+            last_fallback_poll = Instant::now();
+            fs_changed = true;
+        }
         match &mut app.mode {
             ViewMode::List => {
                 if fs_changed {
                     app.refresh_if_changed(query);
                 }
             }
-            ViewMode::Watch { live: Some(ws), .. } => {
+            ViewMode::Watch {
+                live: Some(ws),
+                save_watcher,
+                ..
+            } => {
                 if fs_changed {
                     ws.refresh(live_log, character);
+                }
+                if let Some(sw) = save_watcher.as_mut() {
+                    let (_, save_events) = sw.take_events();
+                    for (kind, dt) in save_events {
+                        ws.record_save_event(kind, dt);
+                    }
                 }
             }
             ViewMode::Watch { live: None, .. } => {}
@@ -457,7 +477,9 @@ fn event_loop(
                         KeyCode::End | KeyCode::Char('G') => app.select_last(),
                         KeyCode::Char('h') => app.toggle_hide_selected(query),
                         KeyCode::Char('a') => app.toggle_show_hidden(),
-                        KeyCode::Enter => app.enter_selected(live_log, character),
+                        KeyCode::Enter => {
+                            app.enter_selected(live_log, query.save_dir.as_deref(), character)
+                        }
                         _ => {}
                     }
                 }
@@ -474,7 +496,7 @@ fn event_loop(
 
 fn draw(f: &mut Frame, app: &mut BrowserApp, live_log: &Path, character: Option<&str>) {
     match &app.mode {
-        ViewMode::Watch { idx, live } => {
+        ViewMode::Watch { idx, live, .. } => {
             if let Some(ws) = live {
                 watch::draw_session(f, ws.session_start, &ws.runs, live_log, character, true);
             } else {
@@ -1191,6 +1213,7 @@ mod tests {
         SessionQuery {
             archive_dir,
             live_log,
+            save_dir: None,
             character: Some("sork".to_string()),
             min_runs: 1,
             days: None,
@@ -1236,7 +1259,7 @@ mod tests {
         assert!(list_txt.contains("Enter inspect"));
         assert!(list_txt.contains("h hide/unhide"));
 
-        app.enter_selected(&live_log, Some("sork"));
+        app.enter_selected(&live_log, None, Some("sork"));
         terminal
             .draw(|f| draw(f, &mut app, &live_log, Some("sork")))
             .unwrap();
@@ -1321,7 +1344,7 @@ mod tests {
         assert_eq!(app.summary.sessions, 2);
 
         // Pressing Enter on the 0-run live row opens live watch and populates when run #1 arrives
-        app.enter_selected(&live_log, Some("sork"));
+        app.enter_selected(&live_log, None, Some("sork"));
         std::fs::write(&live_log, sample_log(20, 1)).unwrap();
         if let ViewMode::Watch { live: Some(ws), .. } = &mut app.mode {
             ws.refresh(&live_log, Some("sork"));
@@ -1348,7 +1371,7 @@ mod tests {
 
         // Enter watch on live session, reopen client again, return to list -> archived + new live row
         app.select_last();
-        app.enter_selected(&live_log, Some("sork"));
+        app.enter_selected(&live_log, None, Some("sork"));
         std::fs::write(archive_dir.join("blz-log-2026-12-12_200000.txt"), sample_log(20, 3))
             .unwrap();
         std::fs::write(&live_log, sample_log(21, 1)).unwrap();
