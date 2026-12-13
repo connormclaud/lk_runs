@@ -73,9 +73,9 @@ struct Args {
     #[arg(long)]
     watch: bool,
 
-    /// Print a compact live status for overlays (e.g. MangoHud exec=): full, last, or pace
-    #[arg(long, value_name = "FIELD", num_args = 0..=1, default_missing_value = "full")]
-    hud: Option<String>,
+    /// Print a compact single-line live status for overlays (e.g. MangoHud exec=)
+    #[arg(long)]
+    hud: bool,
 
     /// Print plain-text summary instead of launching the interactive TUI
     #[arg(long)]
@@ -1092,61 +1092,37 @@ fn probe_pending_save_run(
     })
 }
 
-fn format_hud_line(runs: &[LogRun], field: &str) -> String {
+fn format_hud_line(runs: &[LogRun]) -> String {
     let Some(last) = runs.last() else {
-        return match field {
-            "pace" => "-".to_string(),
-            "last" => "waiting".to_string(),
-            _ => "waiting...".to_string(),
-        };
+        return "waiting...".to_string();
     };
     let st = compute_stats(runs);
+    let mut parts = vec![format!("#{}", runs.len())];
 
-    match field {
-        "last" => match last.total_ms {
-            Some(ms) => {
-                let tot = format_compact_ms(Some(ms)).trim().to_string();
-                format!("#{} {tot}", runs.len())
-            }
-            None => format!("#{}", runs.len()),
-        },
-        "pace" => match (st.med_s, st.rph > 0.0) {
-            (Some(med), true) => format!("{med:.1}s {:.0}/h", st.rph),
-            (Some(med), false) => format!("{med:.1}s"),
-            (None, _) => "-".to_string(),
-        },
-        _ => {
-            let mut parts = vec![format!("#{}", runs.len())];
-            if let Some(ms) = last.total_ms {
-                let tot = format_compact_ms(Some(ms)).trim().to_string();
-                if last.is_afk() {
-                    parts.push(format!("{tot} afk"));
-                } else if let Some(med) = st.med_s {
-                    let delta = ms as f64 / 1000.0 - med;
-                    parts.push(format!("{tot} ({delta:+.1}s)"));
-                } else {
-                    parts.push(tot);
-                }
-            }
-            if let Some(med) = st.med_s {
-                parts.push(format!("med {med:.1}s"));
-            }
-            if st.rph > 0.0 {
-                parts.push(format!("{:.0}/hr", st.rph));
-            }
-            parts.join("  ")
+    if let Some(ms) = last.total_ms {
+        let tot = format_compact_ms(Some(ms)).trim().to_string();
+        if last.is_afk() {
+            parts.push(format!("{tot} afk"));
+        } else if let Some(med) = st.med_s {
+            let delta = ms as f64 / 1000.0 - med;
+            parts.push(format!("{tot} ({delta:+.1}s)"));
+        } else {
+            parts.push(tot);
         }
     }
+    match (st.med_s, st.rph > 0.0) {
+        (Some(med), true) => parts.push(format!("{med:.1}s {:.0}/h", st.rph)),
+        (Some(med), false) => parts.push(format!("{med:.1}s")),
+        (None, true) => parts.push(format!("{:.0}/h", st.rph)),
+        (None, false) => {}
+    }
+
+    parts.join("  ")
 }
 
-fn build_hud_line(
-    live_log: &Path,
-    save_dir: Option<&Path>,
-    character: Option<&str>,
-    field: &str,
-) -> String {
+fn build_hud_line(live_log: &Path, save_dir: Option<&Path>, character: Option<&str>) -> String {
     let Ok(content) = fs::read_to_string(live_log) else {
-        return format_hud_line(&[], field);
+        return "waiting...".to_string();
     };
     let fallback_year = Local::now().year();
     let header_dt = parse_session_header_dt(&content, fallback_year);
@@ -1161,7 +1137,7 @@ fn build_hud_line(
         runs.push(pending);
     }
 
-    format_hud_line(&runs, field)
+    format_hud_line(&runs)
 }
 
 fn main() -> Result<()> {
@@ -1185,11 +1161,8 @@ fn main() -> Result<()> {
         return watch::run(&live_log, save_dir.as_deref(), character);
     }
 
-    if let Some(field) = args.hud.as_deref() {
-        println!(
-            "{}",
-            build_hud_line(&live_log, save_dir.as_deref(), character, field)
-        );
+    if args.hud {
+        println!("{}", build_hud_line(&live_log, save_dir.as_deref(), character));
         return Ok(());
     }
 
@@ -1658,9 +1631,7 @@ mod tests {
 
     #[test]
     fn formats_hud_line_for_empty_first_normal_and_afk_runs() {
-        assert_eq!(format_hud_line(&[], "full"), "waiting...");
-        assert_eq!(format_hud_line(&[], "last"), "waiting");
-        assert_eq!(format_hud_line(&[], "pace"), "-");
+        assert_eq!(format_hud_line(&[]), "waiting...");
 
         let base = NaiveDate::from_ymd_opt(2026, 12, 13)
             .unwrap()
@@ -1675,9 +1646,7 @@ mod tests {
             is_menu_afk: false,
             is_town_afk: false,
         };
-        assert_eq!(format_hud_line(std::slice::from_ref(&r1), "full"), "#1");
-        assert_eq!(format_hud_line(std::slice::from_ref(&r1), "last"), "#1");
-        assert_eq!(format_hud_line(std::slice::from_ref(&r1), "pace"), "-");
+        assert_eq!(format_hud_line(std::slice::from_ref(&r1)), "#1");
 
         let r2 = LogRun {
             exit_dt: base + Duration::milliseconds(20_000),
@@ -1698,16 +1667,8 @@ mod tests {
             is_town_afk: false,
         };
         assert_eq!(
-            format_hud_line(&[r1.clone(), r2.clone(), r3.clone()], "full"),
-            "#3  24.0s (+2.0s)  med 22.0s  164/hr"
-        );
-        assert_eq!(
-            format_hud_line(&[r1.clone(), r2.clone(), r3.clone()], "last"),
-            "#3 24.0s"
-        );
-        assert_eq!(
-            format_hud_line(&[r1.clone(), r2.clone(), r3], "pace"),
-            "22.0s 164/h"
+            format_hud_line(&[r1.clone(), r2.clone(), r3]),
+            "#3  24.0s (+2.0s)  22.0s 164/h"
         );
 
         let r_afk = LogRun {
@@ -1720,8 +1681,8 @@ mod tests {
             is_town_afk: true,
         };
         assert_eq!(
-            format_hud_line(&[r1, r2, r_afk], "full"),
-            "#3  3m00s afk  med 20.0s  180/hr"
+            format_hud_line(&[r1, r2, r_afk]),
+            "#3  3m00s afk  20.0s 180/h"
         );
     }
 
@@ -1751,11 +1712,11 @@ mod tests {
         fs::write(&log_path, &log_with_older_run).unwrap();
 
         // With save_dir enabled, detects unflushed run #2 immediately.
-        let with_save = build_hud_line(&log_path, Some(&save_dir), Some("sork"), "full");
+        let with_save = build_hud_line(&log_path, Some(&save_dir), Some("sork"));
         assert!(with_save.starts_with("#2  "), "got: {with_save}");
 
         // With save_dir disabled (--no-save-watch), shows only logged run #1.
-        let without_save = build_hud_line(&log_path, None, Some("sork"), "full");
+        let without_save = build_hud_line(&log_path, None, Some("sork"));
         assert_eq!(without_save, "#1");
 
         // If blz-log.txt already has a newer header and 0 runs (stale saves), don't emit phantom run.
@@ -1767,7 +1728,7 @@ mod tests {
         );
         fs::write(&log_path, fresh_log_no_runs).unwrap();
         assert_eq!(
-            build_hud_line(&log_path, Some(&save_dir), Some("sork"), "full"),
+            build_hud_line(&log_path, Some(&save_dir), Some("sork")),
             "waiting..."
         );
 

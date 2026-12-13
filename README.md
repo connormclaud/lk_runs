@@ -14,7 +14,7 @@ A CLI and live TUI dashboard for analyzing **Diablo II: Resurrected** offline fa
   - Adaptive whole-session BarChart
   - 10-run rolling median Braille trend chart
   - Multi-column Latest Runs table (newest first) with `★PB`, `stash`, and `pause` tags
-- **In-game MangoHud overlay (`--hud`)**: Compact plain-text output (`--hud`, `--hud=last`, `--hud=pace`) for MangoHud's `exec=` hook, with instant save-dir probing so runs appear before `blz-log.txt` flushes.
+- **In-game MangoHud overlay (`--hud`)**: Compact single-line plain-text output for MangoHud's `exec=` hook, with instant save-dir probing so runs appear before `blz-log.txt` flushes.
 - **Session archiving (`d2r-launch`)**: Lightweight wrapper script that archives `blz-log.txt` before D2R overwrites it on the next launch.
 
 ## Installation
@@ -69,11 +69,11 @@ Print compact live stats directly inside MangoHud using `exec=` (requires `legac
 ```ini
 legacy_layout=false
 custom_text=LK
-exec=/home/<user>/.cargo/bin/lk_runs --hud=last
-exec=/home/<user>/.cargo/bin/lk_runs --hud=pace
+exec=:
+exec=/home/<user>/.cargo/bin/lk_runs --hud
 ```
 
-This fills a 3-column MangoHud row cleanly (`LK | #18 20.2s | 19.0s 183/h`). Use `--hud` with no value for a single combined line (`#18  20.2s (+1.2s)  med 19.0s  183/hr`).
+`exec=:` is a shell no-op that skips column 2 so the single `lk_runs --hud` call right-aligns in column 3 (`LK        #23  23.4s (+4.2s)  19.1s 180/h`).
 
 ### Archiving logs across sessions (`d2r-launch`)
 
