@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
 use chrono::{Datelike, Local, NaiveDateTime};
@@ -22,7 +22,7 @@ use crate::{
 pub(crate) struct WatchState {
     pub(crate) session_start: Option<NaiveDateTime>,
     pub(crate) runs: Vec<LogRun>,
-    last_len: Option<u64>,
+    last_stamp: Option<(u64, Option<SystemTime>)>,
 }
 
 impl WatchState {
@@ -30,24 +30,30 @@ impl WatchState {
         Self {
             session_start: None,
             runs: Vec::new(),
-            last_len: None,
+            last_stamp: None,
         }
     }
 
     pub(crate) fn refresh(&mut self, live_log: &Path, character: Option<&str>) {
         let Ok(meta) = fs::metadata(live_log) else {
+            if self.last_stamp.is_some() {
+                self.session_start = None;
+                self.runs.clear();
+                self.last_stamp = None;
+            }
             return;
         };
         let len = meta.len();
-        if self.last_len == Some(len) {
+        let stamp = (len, meta.modified().ok());
+        if self.last_stamp == Some(stamp) {
             return;
         }
-        let truncated = self.last_len.is_some_and(|prev| len < prev);
-        self.last_len = Some(len);
+        let truncated = self.last_stamp.is_some_and(|(prev_len, _)| len < prev_len);
 
         let Ok(content) = fs::read_to_string(live_log) else {
             return;
         };
+        self.last_stamp = Some(stamp);
         let fallback_year = Local::now().year();
         if let Some(sess) = parse_blz_log_str(&content, character, fallback_year) {
             self.session_start = Some(sess.start_dt);

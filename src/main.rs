@@ -219,7 +219,7 @@ impl AggregateSummary {
             total_runs,
             active_cycles: all_total.len(),
             total_cycles,
-            sessions: sessions.len(),
+            sessions: sessions.iter().filter(|s| !s.runs.is_empty()).count(),
             active_s,
             wall_s,
             clean_total_s,
@@ -520,6 +520,54 @@ pub(crate) fn toggle_session_hidden(sess: &mut LogSession) -> Result<bool> {
     sess.source = new_path;
     sess.is_hidden = !sess.is_hidden;
     Ok(true)
+}
+
+pub(crate) struct SessionQuery {
+    pub(crate) archive_dir: PathBuf,
+    pub(crate) live_log: PathBuf,
+    pub(crate) character: Option<String>,
+    pub(crate) min_runs: usize,
+    pub(crate) days: Option<i64>,
+    pub(crate) since: Option<NaiveDate>,
+    pub(crate) until: Option<NaiveDate>,
+}
+
+impl SessionQuery {
+    pub(crate) fn load(&self, include_hidden: bool, exempt_live_min_runs: bool) -> Result<Vec<LogSession>> {
+        let sessions = load_log_sessions(
+            &self.archive_dir,
+            &self.live_log,
+            self.character.as_deref(),
+            include_hidden,
+        )?;
+        let cutoff_dt = self
+            .days
+            .map(|d| (Local::now() - Duration::days(d)).naive_local());
+
+        Ok(sessions
+            .into_iter()
+            .filter(|s| (exempt_live_min_runs && s.is_live) || s.runs.len() >= self.min_runs)
+            .filter(|s| {
+                if let Some(cut) = cutoff_dt
+                    && s.start_dt < cut
+                {
+                    return false;
+                }
+                let date = s.start_dt.date();
+                if let Some(lo) = self.since
+                    && date < lo
+                {
+                    return false;
+                }
+                if let Some(hi) = self.until
+                    && date > hi
+                {
+                    return false;
+                }
+                true
+            })
+            .collect())
+    }
 }
 
 fn load_log_sessions(
@@ -861,41 +909,24 @@ fn main() -> Result<()> {
 
     let archive_dir = args.log_dir.unwrap_or_else(default_archive_dir);
     let interactive = std::io::stdout().is_terminal() && !args.runs && !args.plain;
-    let sessions = load_log_sessions(&archive_dir, &live_log, character, interactive || args.all)?;
+    let query = SessionQuery {
+        archive_dir,
+        live_log,
+        character: args.char,
+        min_runs: args.min_runs,
+        days: args.days,
+        since: args.since,
+        until: args.until,
+    };
+    let mut filtered = query.load(interactive || args.all, interactive)?;
 
-    let cutoff_dt = args.days.map(|d| (Local::now() - Duration::days(d)).naive_local());
-
-    let mut filtered: Vec<LogSession> = sessions
-        .into_iter()
-        .filter(|s| s.runs.len() >= args.min_runs)
-        .filter(|s| {
-            if let Some(cut) = cutoff_dt
-                && s.start_dt < cut
-            {
-                return false;
-            }
-            let date = s.start_dt.date();
-            if let Some(lo) = args.since
-                && date < lo
-            {
-                return false;
-            }
-            if let Some(hi) = args.until
-                && date > hi
-            {
-                return false;
-            }
-            true
-        })
-        .collect();
+    if interactive {
+        return browser::run(filtered, &query, args.all, args.last);
+    }
 
     if filtered.is_empty() {
         println!("No blz-log sessions matched the given filters.");
         return Ok(());
-    }
-
-    if interactive {
-        return browser::run(filtered, &live_log, character, args.all, args.last);
     }
 
     if let Some(n) = args.last

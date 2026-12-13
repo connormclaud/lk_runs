@@ -1,8 +1,12 @@
-use std::path::Path;
-use std::time::Duration;
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
-use chrono::NaiveDate;
+use chrono::{Local, NaiveDate};
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use ratatui::{
     Frame,
     crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
@@ -13,10 +17,172 @@ use ratatui::{
 };
 
 use crate::{
-    AggregateSummary, DIST_BUCKETS, LogSession, SessionStats, compute_drift, compute_stats,
-    format_drift_plain, format_duration, mean, percentile, sparkline, toggle_session_hidden,
+    AggregateSummary, DIST_BUCKETS, LogSession, SessionQuery, SessionStats, compute_drift,
+    compute_stats, format_drift_plain, format_duration, mean, percentile, sparkline,
+    toggle_session_hidden,
     watch::{self, WatchState},
 };
+
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
+const FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+struct SourceWatcher {
+    _watcher: RecommendedWatcher,
+    rx: Receiver<()>,
+    live_parent: PathBuf,
+    watching_live: bool,
+    archive_dir: PathBuf,
+    watching_archive: bool,
+}
+
+impl SourceWatcher {
+    fn new(archive_dir: &Path, live_log: &Path) -> Option<Self> {
+        let (tx, rx) = mpsc::channel();
+        let live_name = live_log.file_name().map(|n| n.to_os_string());
+
+        let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            let Ok(ev) = res else {
+                let _ = tx.send(());
+                return;
+            };
+            if matches!(ev.kind, EventKind::Access(_)) {
+                return;
+            }
+            let relevant = ev.paths.is_empty()
+                || ev.paths.iter().any(|p| {
+                    let Some(name) = p.file_name() else {
+                        return false;
+                    };
+                    if live_name.as_deref() == Some(name) {
+                        return true;
+                    }
+                    name.to_str().is_some_and(|s| {
+                        s.starts_with("blz-log")
+                            && (s.ends_with(".txt") || s.ends_with(".txt.hidden"))
+                    })
+                });
+            if relevant {
+                let _ = tx.send(());
+            }
+        })
+        .ok()?;
+
+        let live_parent = live_log
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let watching_live = live_parent.is_dir()
+            && watcher
+                .watch(&live_parent, RecursiveMode::NonRecursive)
+                .is_ok();
+        let watching_archive = archive_dir.is_dir()
+            && watcher
+                .watch(archive_dir, RecursiveMode::NonRecursive)
+                .is_ok();
+
+        Some(Self {
+            _watcher: watcher,
+            rx,
+            live_parent,
+            watching_live,
+            archive_dir: archive_dir.to_path_buf(),
+            watching_archive,
+        })
+    }
+
+    fn take_changed(&mut self) -> bool {
+        let mut changed = false;
+        while self.rx.try_recv().is_ok() {
+            changed = true;
+        }
+        if !self.watching_live && self.live_parent.is_dir() {
+            self.watching_live = self
+                ._watcher
+                .watch(&self.live_parent, RecursiveMode::NonRecursive)
+                .is_ok();
+            if self.watching_live {
+                changed = true;
+            }
+        }
+        if !self.watching_archive && self.archive_dir.is_dir() {
+            self.watching_archive = self
+                ._watcher
+                .watch(&self.archive_dir, RecursiveMode::NonRecursive)
+                .is_ok();
+            if self.watching_archive {
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SourceSnapshot {
+    live: Option<FileStamp>,
+    archives: Vec<(OsString, FileStamp)>,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    meta.is_file().then(|| FileStamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    })
+}
+
+fn snapshot_sources(archive_dir: &Path, live_log: &Path) -> SourceSnapshot {
+    let live = file_stamp(live_log);
+    let mut archives = Vec::new();
+    if let Ok(entries) = fs::read_dir(archive_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !name_str.starts_with("blz-log")
+                || !(name_str.ends_with(".txt") || name_str.ends_with(".txt.hidden"))
+            {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata()
+                && meta.is_file()
+            {
+                archives.push((
+                    name,
+                    FileStamp {
+                        len: meta.len(),
+                        modified: meta.modified().ok(),
+                    },
+                ));
+            }
+        }
+    }
+    archives.sort_by(|a, b| a.0.cmp(&b.0));
+    SourceSnapshot { live, archives }
+}
+
+fn ensure_live_session(sessions: &mut Vec<LogSession>, live_log: &Path) {
+    if sessions.iter().any(|s| s.is_live) {
+        return;
+    }
+    let now = Local::now().naive_local();
+    sessions.push(LogSession {
+        start_dt: now,
+        end_dt: now,
+        runs: Vec::new(),
+        source: live_log.to_path_buf(),
+        is_live: true,
+        is_hidden: false,
+    });
+}
 
 enum ViewMode {
     List,
@@ -36,6 +202,7 @@ struct BrowserApp {
     table_state: TableState,
     status_msg: Option<String>,
     mode: ViewMode,
+    last_snapshot: Option<SourceSnapshot>,
 }
 
 impl BrowserApp {
@@ -52,6 +219,7 @@ impl BrowserApp {
             table_state: TableState::default(),
             status_msg: None,
             mode: ViewMode::List,
+            last_snapshot: None,
         };
         app.rebuild_visible(None);
         app
@@ -69,10 +237,20 @@ impl BrowserApp {
             .enumerate()
             .filter_map(|(i, s)| (self.show_hidden || !s.is_hidden).then_some(i))
             .collect();
-        if let Some(n) = self.last
-            && vis.len() > n
-        {
-            vis = vis.split_off(vis.len() - n);
+        if let Some(n) = self.last {
+            let live_placeholder = vis
+                .last()
+                .copied()
+                .filter(|&i| self.sessions[i].is_live && self.sessions[i].runs.is_empty());
+            if live_placeholder.is_some() {
+                vis.pop();
+            }
+            if vis.len() > n {
+                vis = vis.split_off(vis.len() - n);
+            }
+            if let Some(idx) = live_placeholder {
+                vis.push(idx);
+            }
         }
         self.visible = vis;
 
@@ -123,7 +301,7 @@ impl BrowserApp {
         }
     }
 
-    fn toggle_hide_selected(&mut self) {
+    fn toggle_hide_selected(&mut self, query: &SessionQuery) {
         let Some(real_idx) = self.selected_real_idx() else {
             return;
         };
@@ -132,6 +310,7 @@ impl BrowserApp {
                 self.status_msg = None;
                 let keep = self.show_hidden.then_some(real_idx);
                 self.rebuild_visible(keep);
+                self.last_snapshot = Some(snapshot_sources(&query.archive_dir, &query.live_log));
             }
             Ok(false) => {
                 self.status_msg = Some("Cannot hide live session".to_string());
@@ -139,6 +318,42 @@ impl BrowserApp {
             Err(e) => {
                 self.status_msg = Some(format!("Hide failed: {e}"));
             }
+        }
+    }
+
+    fn reload(&mut self, query: &SessionQuery, snap: SourceSnapshot) {
+        let Ok(mut sessions) = query.load(true, true) else {
+            return;
+        };
+        ensure_live_session(&mut sessions, &query.live_log);
+        let was_at_end = self.visible.is_empty()
+            || self
+                .table_state
+                .selected()
+                .is_some_and(|row| row + 1 == self.visible.len());
+        let selected_start = self.selected_real_idx().map(|i| self.sessions[i].start_dt);
+
+        self.sessions = sessions;
+        self.stats = self
+            .sessions
+            .iter()
+            .map(|s| compute_stats(&s.runs))
+            .collect();
+
+        let keep_real_idx = if was_at_end {
+            self.table_state.select(None);
+            None
+        } else {
+            selected_start.and_then(|dt| self.sessions.iter().position(|s| s.start_dt == dt))
+        };
+        self.rebuild_visible(keep_real_idx);
+        self.last_snapshot = Some(snap);
+    }
+
+    fn refresh_if_changed(&mut self, query: &SessionQuery) {
+        let snap = snapshot_sources(&query.archive_dir, &query.live_log);
+        if self.last_snapshot.as_ref() != Some(&snap) {
+            self.reload(query, snap);
         }
     }
 
@@ -162,36 +377,23 @@ impl BrowserApp {
         self.mode = ViewMode::Watch { idx, live };
     }
 
-    fn return_to_list(&mut self) {
-        if let ViewMode::Watch { idx, live: Some(ws) } = &self.mode
-            && !ws.runs.is_empty()
-            && *idx < self.sessions.len()
-        {
-            let real_idx = *idx;
-            self.sessions[real_idx].runs = ws.runs.clone();
-            if let Some(start) = ws.session_start {
-                self.sessions[real_idx].start_dt = start;
-            }
-            if let Some(last) = ws.runs.last() {
-                self.sessions[real_idx].end_dt = last.exit_dt;
-            }
-            self.stats[real_idx] = compute_stats(&self.sessions[real_idx].runs);
-            self.rebuild_visible(Some(real_idx));
-        }
+    fn return_to_list(&mut self, query: &SessionQuery) {
         self.mode = ViewMode::List;
+        self.refresh_if_changed(query);
     }
 }
 
 pub fn run(
-    sessions: Vec<LogSession>,
-    live_log: &Path,
-    character: Option<&str>,
+    mut sessions: Vec<LogSession>,
+    query: &SessionQuery,
     show_hidden: bool,
     last: Option<usize>,
 ) -> Result<()> {
+    ensure_live_session(&mut sessions, &query.live_log);
     let mut app = BrowserApp::new(sessions, show_hidden, last);
+    app.last_snapshot = Some(snapshot_sources(&query.archive_dir, &query.live_log));
     let mut terminal = ratatui::init();
-    let res = event_loop(&mut terminal, &mut app, live_log, character);
+    let res = event_loop(&mut terminal, &mut app, query);
     ratatui::restore();
     res
 }
@@ -199,17 +401,40 @@ pub fn run(
 fn event_loop(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut BrowserApp,
-    live_log: &Path,
-    character: Option<&str>,
+    query: &SessionQuery,
 ) -> Result<()> {
+    let live_log = &query.live_log;
+    let character = query.character.as_deref();
+    let mut watcher = SourceWatcher::new(&query.archive_dir, live_log);
+    app.refresh_if_changed(query);
+    let mut last_fallback_poll = Instant::now();
+
     loop {
-        if let ViewMode::Watch { live: Some(ws), .. } = &mut app.mode {
-            ws.refresh(live_log, character);
+        let fs_changed = match watcher.as_mut() {
+            Some(w) => w.take_changed(),
+            None if last_fallback_poll.elapsed() >= FALLBACK_POLL_INTERVAL => {
+                last_fallback_poll = Instant::now();
+                true
+            }
+            None => false,
+        };
+        match &mut app.mode {
+            ViewMode::List => {
+                if fs_changed {
+                    app.refresh_if_changed(query);
+                }
+            }
+            ViewMode::Watch { live: Some(ws), .. } => {
+                if fs_changed {
+                    ws.refresh(live_log, character);
+                }
+            }
+            ViewMode::Watch { live: None, .. } => {}
         }
 
         terminal.draw(|f| draw(f, app, live_log, character))?;
 
-        if event::poll(Duration::from_millis(250))?
+        if event::poll(POLL_INTERVAL)?
             && let Event::Key(key) = event::read()?
             && key.kind == KeyEventKind::Press
         {
@@ -230,14 +455,14 @@ fn event_loop(
                         KeyCode::PageDown => app.select_delta(10),
                         KeyCode::Home | KeyCode::Char('g') => app.select_first(),
                         KeyCode::End | KeyCode::Char('G') => app.select_last(),
-                        KeyCode::Char('h') => app.toggle_hide_selected(),
+                        KeyCode::Char('h') => app.toggle_hide_selected(query),
                         KeyCode::Char('a') => app.toggle_show_hidden(),
                         KeyCode::Enter => app.enter_selected(live_log, character),
                         _ => {}
                     }
                 }
                 ViewMode::Watch { .. } => match key.code {
-                    KeyCode::Esc | KeyCode::Backspace => app.return_to_list(),
+                    KeyCode::Esc | KeyCode::Backspace => app.return_to_list(query),
                     KeyCode::Char('q') => break,
                     _ => {}
                 },
@@ -305,9 +530,14 @@ fn draw_list(f: &mut Frame, app: &mut BrowserApp, character: Option<&str>) {
             .title(Span::styled(" Time Budget ", Style::default().fg(Color::Gray)));
         let inner = block.inner(chunks[1]);
         f.render_widget(block, chunks[1]);
+        let empty_msg = if app.hidden_count() > 0 {
+            "No visible sessions (press 'a' to show hidden)"
+        } else {
+            "Waiting for sessions..."
+        };
         f.render_widget(
             Paragraph::new(Span::styled(
-                "No visible sessions (press 'a' to show hidden)",
+                empty_msg,
                 Style::default().fg(Color::DarkGray),
             )),
             inner,
@@ -381,7 +611,7 @@ fn draw_list(f: &mut Frame, app: &mut BrowserApp, character: Option<&str>) {
                 format!(
                     "{} • {} sessions{}",
                     char_label,
-                    app.visible.len(),
+                    app.summary.sessions,
                     hidden_info
                 ),
                 Style::default().fg(Color::DarkGray),
@@ -521,22 +751,36 @@ fn draw_sessions_table(
         .map(|&idx| {
             let s = &sessions[idx];
             let st = &stats[idx];
-            let date = s.start_dt.date();
-            let start_str = if prev_date == Some(date) {
-                format!("           {}", s.start_dt.format("%H:%M"))
+            let start_cell = if s.is_live && s.runs.is_empty() {
+                Cell::from("live (waiting)   ●").style(Style::default().fg(Color::Cyan))
             } else {
-                prev_date = Some(date);
-                s.start_dt.format("%Y-%m-%d %H:%M").to_string()
-            };
-            let start_cell = if s.is_live {
-                Cell::from(format!("{start_str} ●")).style(Style::default().fg(Color::Cyan))
-            } else if s.is_hidden {
-                Cell::from(format!("{start_str} H")).style(Style::default().fg(Color::DarkGray))
-            } else {
-                Cell::from(start_str)
+                let date = s.start_dt.date();
+                let start_str = if prev_date == Some(date) {
+                    format!("           {}", s.start_dt.format("%H:%M"))
+                } else {
+                    prev_date = Some(date);
+                    s.start_dt.format("%Y-%m-%d %H:%M").to_string()
+                };
+                if s.is_live {
+                    Cell::from(format!("{start_str} ●")).style(Style::default().fg(Color::Cyan))
+                } else if s.is_hidden {
+                    Cell::from(format!("{start_str} H"))
+                        .style(Style::default().fg(Color::DarkGray))
+                } else {
+                    Cell::from(start_str)
+                }
             };
 
-            let dur_str = format_duration(st.active_s.round() as i64);
+            let dur_cell = if s.runs.is_empty() {
+                rcell("-").style(Style::default().fg(Color::DarkGray))
+            } else {
+                rcell(format_duration(st.active_s.round() as i64))
+            };
+            let runs_cell = if s.runs.is_empty() {
+                rcell("0").style(Style::default().fg(Color::DarkGray))
+            } else {
+                rcell(s.runs.len().to_string())
+            };
 
             let best_cell = match st.best_s {
                 Some(v) => rcell(format!("{v:.1}s")).style(Style::default().fg(Color::Green)),
@@ -593,8 +837,8 @@ fn draw_sessions_table(
 
             Row::new(vec![
                 start_cell,
-                rcell(dur_str),
-                rcell(s.runs.len().to_string()),
+                dur_cell,
+                runs_cell,
                 best_cell,
                 med_cell,
                 iqr_cell,
@@ -943,10 +1187,42 @@ mod tests {
             .join("\n")
     }
 
+    fn test_query(archive_dir: PathBuf, live_log: PathBuf) -> SessionQuery {
+        SessionQuery {
+            archive_dir,
+            live_log,
+            character: Some("sork".to_string()),
+            min_runs: 1,
+            days: None,
+            since: None,
+            until: None,
+        }
+    }
+
+    fn sample_log(hour: u32, runs: usize) -> String {
+        let mut out = format!(
+            "12/12 {hour:02}:00:00.000  [D2Win/2] [D:\\jenkins\\CommonMain.cpp:354]: BUILD: 95041 -- UTC Time 2026-12-12 {hour:02}:00:00\n"
+        );
+        for i in 0..runs {
+            let total_s = 10 + i * 25;
+            let m = total_s / 60;
+            let s = total_s % 60;
+            out.push_str(&format!(
+                "12/12 {hour:02}:{m:02}:{s:02}.000  [SaveSystem/4] [<>:0]: Mounting sork at c:/path in mode 4\n"
+            ));
+            out.push_str(&format!(
+                "12/12 {hour:02}:{m:02}:{s:02}.040  [SaveSystem/4] [<>:0]: Mounting Settings at c:/path in mode 4\n"
+            ));
+        }
+        out
+    }
+
     #[test]
     fn browser_renders_list_and_switches_to_watch_and_back() {
         let mut app = BrowserApp::new(vec![sample_session()], false, None);
-        let live_log = PathBuf::from("/tmp/blz-log.txt");
+        let live_log = PathBuf::from("/tmp/blz-log-nonexistent.txt");
+        let query = test_query(PathBuf::from("/tmp/lk_runs_nonexistent_dir"), live_log.clone());
+        app.last_snapshot = Some(snapshot_sources(&query.archive_dir, &query.live_log));
         let backend = TestBackend::new(140, 32);
         let mut terminal = Terminal::new(backend).unwrap();
 
@@ -968,16 +1244,18 @@ mod tests {
         assert!(watch_txt.contains("Drift (AFK%)"));
         assert!(watch_txt.contains("Esc back"));
 
-        app.return_to_list();
+        app.return_to_list(&query);
         assert!(matches!(app.mode, ViewMode::List));
     }
 
     #[test]
     fn hide_unhide_and_show_all_renames_file_and_updates_visible() {
         let dir = std::env::temp_dir().join(format!("lk_runs_hide_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
         let file = dir.join("blz-log-2026-12-12_180000.txt");
         std::fs::write(&file, "dummy").unwrap();
+        let query = test_query(dir.clone(), dir.join("live-blz-log.txt"));
 
         let mut sess = sample_session();
         sess.source = file.clone();
@@ -986,7 +1264,7 @@ mod tests {
         assert_eq!(app.visible.len(), 1);
 
         // Hide -> renamed to .hidden and removed from visible list
-        app.toggle_hide_selected();
+        app.toggle_hide_selected(&query);
         let hidden_file = dir.join("blz-log-2026-12-12_180000.txt.hidden");
         assert!(!file.exists());
         assert!(hidden_file.exists());
@@ -998,11 +1276,154 @@ mod tests {
         assert_eq!(app.visible.len(), 1);
 
         // Unhide -> renamed back to .txt
-        app.toggle_hide_selected();
+        app.toggle_hide_selected(&query);
         assert!(file.exists());
         assert!(!hidden_file.exists());
         assert_eq!(app.hidden_count(), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_updates_when_client_reopens_and_preserves_selection() {
+        let root = std::env::temp_dir().join(format!("lk_runs_reopen_test_{}", std::process::id()));
+        let archive_dir = root.join("archive");
+        let live_log = root.join("blz-log.txt");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&archive_dir).unwrap();
+
+        // Start with 1 archived session (18:00) and 1 live session (19:00)
+        std::fs::write(archive_dir.join("blz-log-2026-12-12_180000.txt"), sample_log(18, 2))
+            .unwrap();
+        std::fs::write(&live_log, sample_log(19, 2)).unwrap();
+
+        let query = test_query(archive_dir.clone(), live_log.clone());
+        let initial = query.load(true, true).unwrap();
+        assert_eq!(initial.len(), 2);
+
+        let mut app = BrowserApp::new(initial, false, None);
+        app.last_snapshot = Some(snapshot_sources(&archive_dir, &live_log));
+        assert_eq!(app.selected_real_idx(), Some(1));
+        assert!(app.sessions[1].is_live);
+
+        // Reopen client: 19:00 is archived, live log is truncated to header only (0 runs)
+        std::fs::write(archive_dir.join("blz-log-2026-12-12_190000.txt"), sample_log(19, 2))
+            .unwrap();
+        std::fs::write(&live_log, sample_log(20, 0)).unwrap();
+
+        app.refresh_if_changed(&query);
+        // Permanent live row stays at the bottom with 0 runs, and selection follows it
+        assert_eq!(app.sessions.len(), 3);
+        assert!(!app.sessions[1].is_live);
+        assert!(app.sessions[2].is_live);
+        assert!(app.sessions[2].runs.is_empty());
+        assert_eq!(app.selected_real_idx(), Some(2));
+        assert_eq!(app.summary.sessions, 2);
+
+        // Pressing Enter on the 0-run live row opens live watch and populates when run #1 arrives
+        app.enter_selected(&live_log, Some("sork"));
+        std::fs::write(&live_log, sample_log(20, 1)).unwrap();
+        if let ViewMode::Watch { live: Some(ws), .. } = &mut app.mode {
+            ws.refresh(&live_log, Some("sork"));
+            assert_eq!(ws.runs.len(), 1);
+        } else {
+            panic!("expected live watch mode");
+        }
+        app.return_to_list(&query);
+        assert_eq!(app.sessions.len(), 3);
+        assert!(app.sessions[2].is_live);
+        assert_eq!(app.sessions[2].runs.len(), 1);
+        assert_eq!(app.selected_real_idx(), Some(2));
+        assert_eq!(app.summary.sessions, 3);
+
+        // Scroll up to the first session (18:00), then complete more runs in live session
+        app.select_first();
+        assert_eq!(app.selected_real_idx(), Some(0));
+        std::fs::write(&live_log, sample_log(20, 3)).unwrap();
+
+        app.refresh_if_changed(&query);
+        assert_eq!(app.sessions[2].runs.len(), 3);
+        // Selection stays on the 18:00 session while browsing history
+        assert_eq!(app.selected_real_idx(), Some(0));
+
+        // Enter watch on live session, reopen client again, return to list -> archived + new live row
+        app.select_last();
+        app.enter_selected(&live_log, Some("sork"));
+        std::fs::write(archive_dir.join("blz-log-2026-12-12_200000.txt"), sample_log(20, 3))
+            .unwrap();
+        std::fs::write(&live_log, sample_log(21, 1)).unwrap();
+
+        app.return_to_list(&query);
+        assert_eq!(app.sessions.len(), 4);
+        assert!(!app.sessions[2].is_live);
+        assert!(app.sessions[3].is_live);
+        assert_eq!(app.selected_real_idx(), Some(3));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn source_watcher_notifies_on_archive_and_live_changes() {
+        let root = std::env::temp_dir().join(format!("lk_runs_watch_test_{}", std::process::id()));
+        let archive_dir = root.join("archive");
+        let live_log = root.join("blz-log.txt");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&archive_dir).unwrap();
+        std::fs::write(&live_log, sample_log(18, 1)).unwrap();
+
+        let mut watcher = SourceWatcher::new(&archive_dir, &live_log).expect("watcher");
+        let _ = watcher.take_changed();
+
+        // New archived log triggers notification
+        std::fs::write(archive_dir.join("blz-log-2026-12-12_180000.txt"), sample_log(18, 1))
+            .unwrap();
+        assert!(
+            watcher.rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "expected notify event for archived log"
+        );
+        let _ = watcher.take_changed();
+
+        // Updating live log triggers notification
+        std::fs::write(&live_log, sample_log(19, 1)).unwrap();
+        assert!(
+            watcher.rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "expected notify event for live log"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn last_filter_keeps_live_placeholder_without_stealing_a_slot() {
+        let mut sessions = vec![sample_session(), sample_session()];
+        sessions[1].start_dt = sessions[0].start_dt + chrono::Duration::hours(1);
+        ensure_live_session(&mut sessions, Path::new("/tmp/blz-log-nonexistent.txt"));
+        assert_eq!(sessions.len(), 3);
+
+        let app = BrowserApp::new(sessions, false, Some(1));
+        // --last 1 keeps the 1 most recent real session + the 0-run live placeholder
+        assert_eq!(app.visible, vec![1, 2]);
+        assert_eq!(app.summary.sessions, 1);
+    }
+
+    #[test]
+    fn until_filter_is_not_bypassed_by_live_placeholder() {
+        let root = std::env::temp_dir().join(format!("lk_runs_until_test_{}", std::process::id()));
+        let archive_dir = root.join("archive");
+        let live_log = root.join("blz-log.txt");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&archive_dir).unwrap();
+        std::fs::write(&live_log, sample_log(19, 2)).unwrap();
+
+        let mut query = test_query(archive_dir, live_log.clone());
+        query.until = Some(NaiveDate::from_ymd_opt(2026, 12, 1).unwrap());
+
+        let mut sessions = query.load(true, true).unwrap();
+        ensure_live_session(&mut sessions, &live_log);
+        assert_eq!(sessions.len(), 1);
+        assert!(sessions[0].is_live);
+        assert!(sessions[0].runs.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
