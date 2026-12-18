@@ -1167,6 +1167,7 @@ mod tests {
                 has_stash: false,
                 is_menu_afk: false,
                 is_town_afk: false,
+                is_aborted: false,
             },
             LogRun {
                 exit_dt: base + chrono::Duration::seconds(22),
@@ -1176,6 +1177,7 @@ mod tests {
                 has_stash: false,
                 is_menu_afk: false,
                 is_town_afk: false,
+                is_aborted: false,
             },
             LogRun {
                 exit_dt: base + chrono::Duration::seconds(58),
@@ -1185,6 +1187,7 @@ mod tests {
                 has_stash: false,
                 is_menu_afk: true,
                 is_town_afk: false,
+                is_aborted: false,
             },
         ];
         LogSession {

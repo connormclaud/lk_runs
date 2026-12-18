@@ -23,7 +23,7 @@ use ratatui::{
 };
 
 use crate::{
-    LogRun, TOWN_AFK_MS, TimeBudget, compute_stats, format_compact_ms, format_duration,
+    LogRun, MIN_RUN_MS, TOWN_AFK_MS, TimeBudget, compute_stats, format_compact_ms, format_duration,
     parse_blz_log_str, time_budget,
 };
 
@@ -308,6 +308,7 @@ impl WatchState {
             (delta > 0).then_some(delta)
         });
         let is_town_afk = total_ms.is_some_and(|t| t >= TOWN_AFK_MS);
+        let is_aborted = !is_town_afk && total_ms.is_some_and(|t| t < MIN_RUN_MS);
 
         self.pending_runs.push(LogRun {
             exit_dt,
@@ -317,6 +318,7 @@ impl WatchState {
             has_stash: self.mid_stash_since_exit,
             is_menu_afk: false,
             is_town_afk,
+            is_aborted,
         });
         self.mid_stash_since_exit = false;
         if self.session_start.is_none() {
@@ -741,7 +743,7 @@ fn draw_chart(
         .iter()
         .enumerate()
         .filter_map(|(i, r)| {
-            (!r.is_afk())
+            (!r.is_excluded())
                 .then_some(r.total_ms)
                 .flatten()
                 .map(|ms| (i + 1, r, ms as f64 / 1000.0))
@@ -888,7 +890,7 @@ fn rolling_median_series(runs: &[LogRun], window: usize) -> Vec<(f64, f64)> {
         .iter()
         .enumerate()
         .filter_map(|(i, r)| {
-            (!r.is_afk())
+            (!r.is_excluded())
                 .then_some(r.total_ms)
                 .flatten()
                 .map(|ms| (i + 1, ms as f64 / 1000.0))
@@ -1014,7 +1016,7 @@ fn build_run_row<'a>(
     best_s: Option<f64>,
 ) -> Row<'a> {
     let tot = format_compact_ms(r.total_ms);
-    let (delta_str, delta_col) = if r.is_afk() {
+    let (delta_str, delta_col) = if r.is_excluded() {
         ("    -".into(), Color::DarkGray)
     } else {
         match (r.total_ms, med_s) {
@@ -1035,7 +1037,7 @@ fn build_run_row<'a>(
     let load = format_compact_ms(r.load_ms);
     let ig = format_compact_ms(r.ingame_ms);
 
-    let is_pb = if r.is_afk() {
+    let is_pb = if r.is_excluded() {
         false
     } else {
         match (r.total_ms, best_s) {
@@ -1053,11 +1055,16 @@ fn build_run_row<'a>(
     if r.is_afk() {
         tags.push("afk");
     }
+    if r.is_aborted {
+        tags.push("abort");
+    }
     let tag_str = tags.join(" ");
     let tag_col = if is_pb {
         Color::LightGreen
     } else if r.is_afk() {
         Color::Yellow
+    } else if r.is_aborted {
+        Color::Red
     } else if r.has_stash {
         Color::Magenta
     } else {
@@ -1191,6 +1198,7 @@ mod tests {
                     has_stash: i == n - 1,
                     is_menu_afk: false,
                     is_town_afk: false,
+                    is_aborted: false,
                 }
             })
             .collect()

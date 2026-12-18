@@ -16,6 +16,7 @@ use comfy_table::{
 use owo_colors::OwoColorize;
 
 pub(crate) const TOWN_AFK_MS: i64 = 120_000;
+pub(crate) const MIN_RUN_MS: i64 = 10_000;
 const MENU_AFK_MS: i64 = 10_000;
 const CLUSTER_WINDOW_MS: i64 = 250;
 
@@ -95,11 +96,16 @@ pub(crate) struct LogRun {
     pub(crate) has_stash: bool,
     pub(crate) is_menu_afk: bool,
     pub(crate) is_town_afk: bool,
+    pub(crate) is_aborted: bool,
 }
 
 impl LogRun {
     pub(crate) fn is_afk(&self) -> bool {
         self.is_menu_afk || self.is_town_afk
+    }
+
+    pub(crate) fn is_excluded(&self) -> bool {
+        self.is_afk() || self.is_aborted
     }
 }
 
@@ -188,7 +194,7 @@ impl AggregateSummary {
             all_runs.extend(s.runs.iter().cloned());
 
             for r in &s.runs {
-                if !r.is_afk()
+                if !r.is_excluded()
                     && let Some(ms) = r.total_ms
                 {
                     let sec = ms as f64 / 1000.0;
@@ -201,11 +207,13 @@ impl AggregateSummary {
                 }
                 if let Some(ms) = r.load_ms
                     && !r.is_menu_afk
+                    && !r.is_aborted
                 {
                     all_clean_loads.push(ms as f64 / 1000.0);
                 }
                 if let Some(ms) = r.ingame_ms
                     && !r.is_town_afk
+                    && !r.is_aborted
                 {
                     all_ingame.push(ms as f64 / 1000.0);
                 }
@@ -544,6 +552,9 @@ pub(crate) fn parse_blz_log_str(
                     let is_town_afk = ingame_ms.is_some_and(|ig| ig >= TOWN_AFK_MS)
                         || (load_anchor.is_none()
                             && total_ms.is_some_and(|t| t >= TOWN_AFK_MS));
+                    let is_aborted = !is_menu_afk
+                        && !is_town_afk
+                        && total_ms.is_some_and(|t| load_anchor.is_none() || t < MIN_RUN_MS);
 
                     runs.push(LogRun {
                         exit_dt: c.start_dt,
@@ -553,6 +564,7 @@ pub(crate) fn parse_blz_log_str(
                         has_stash: mid_stash_saves > 0,
                         is_menu_afk,
                         is_town_afk,
+                        is_aborted,
                     });
 
                     prev_exit_ms = Some(exit_ms);
@@ -767,16 +779,20 @@ pub(crate) fn compute_stats(runs: &[LogRun]) -> SessionStats {
     for r in runs {
         if r.is_afk() {
             afk_count += 1;
-        } else if let Some(ms) = r.total_ms {
+        } else if !r.is_aborted
+            && let Some(ms) = r.total_ms
+        {
             chrono_totals.push(ms as f64 / 1000.0);
         }
         if let Some(ms) = r.load_ms
             && !r.is_menu_afk
+            && !r.is_aborted
         {
             clean_loads.push(ms as f64 / 1000.0);
         }
         if let Some(ms) = r.ingame_ms
             && !r.is_town_afk
+            && !r.is_aborted
         {
             ingames.push(ms as f64 / 1000.0);
         }
@@ -846,6 +862,9 @@ pub(crate) fn time_budget(runs: &[LogRun]) -> TimeBudget {
     let mut afk_s = 0.0_f64;
 
     for r in runs {
+        if r.is_aborted {
+            continue;
+        }
         let Some(t_ms) = r.total_ms else {
             continue;
         };
@@ -1081,6 +1100,7 @@ fn probe_pending_save_run(
         (delta > 0).then_some(delta)
     });
     let is_town_afk = total_ms.is_some_and(|t| t >= TOWN_AFK_MS);
+    let is_aborted = !is_town_afk && total_ms.is_some_and(|t| t < MIN_RUN_MS);
     Some(LogRun {
         exit_dt,
         total_ms,
@@ -1089,6 +1109,7 @@ fn probe_pending_save_run(
         has_stash: false,
         is_menu_afk: false,
         is_town_afk,
+        is_aborted,
     })
 }
 
@@ -1103,6 +1124,8 @@ fn format_hud_line(runs: &[LogRun]) -> String {
         let tot = format_compact_ms(Some(ms)).trim().to_string();
         if last.is_afk() {
             parts.push(format!("{tot} afk"));
+        } else if last.is_aborted {
+            parts.push(format!("{tot} abort"));
         } else if let Some(med) = st.med_s {
             let delta = ms as f64 / 1000.0 - med;
             parts.push(format!("{tot} ({delta:+.1}s)"));
@@ -1310,7 +1333,7 @@ fn main() -> Result<()> {
                 .bold()
             );
             for (idx, r) in s.runs.iter().enumerate() {
-                let delta = if r.is_afk() {
+                let delta = if r.is_excluded() {
                     "    - ".dimmed().to_string()
                 } else {
                     match (r.total_ms, st.med_s) {
@@ -1333,6 +1356,9 @@ fn main() -> Result<()> {
                 }
                 if r.is_afk() {
                     tags.push_str(&format!(" {}", "[afk]".yellow()));
+                }
+                if r.is_aborted {
+                    tags.push_str(&format!(" {}", "[abort]".red()));
                 }
                 let load_str = if r.is_menu_afk {
                     format_compact_ms(r.load_ms).yellow().to_string()
@@ -1645,6 +1671,7 @@ mod tests {
             has_stash: false,
             is_menu_afk: false,
             is_town_afk: false,
+            is_aborted: false,
         };
         assert_eq!(format_hud_line(std::slice::from_ref(&r1)), "#1");
 
@@ -1656,6 +1683,7 @@ mod tests {
             has_stash: false,
             is_menu_afk: false,
             is_town_afk: false,
+            is_aborted: false,
         };
         let r3 = LogRun {
             exit_dt: base + Duration::milliseconds(44_000),
@@ -1665,6 +1693,7 @@ mod tests {
             has_stash: false,
             is_menu_afk: false,
             is_town_afk: false,
+            is_aborted: false,
         };
         assert_eq!(
             format_hud_line(&[r1.clone(), r2.clone(), r3]),
@@ -1679,10 +1708,26 @@ mod tests {
             has_stash: false,
             is_menu_afk: false,
             is_town_afk: true,
+            is_aborted: false,
         };
         assert_eq!(
-            format_hud_line(&[r1, r2, r_afk]),
+            format_hud_line(&[r1.clone(), r2.clone(), r_afk]),
             "#3  3m00s afk  20.0s 180/h"
+        );
+
+        let r_abort = LogRun {
+            exit_dt: base + Duration::milliseconds(28_500),
+            total_ms: Some(8_500),
+            load_ms: None,
+            ingame_ms: None,
+            has_stash: false,
+            is_menu_afk: false,
+            is_town_afk: false,
+            is_aborted: true,
+        };
+        assert_eq!(
+            format_hud_line(&[r1, r2, r_abort]),
+            "#3  8.5s abort  20.0s 180/h"
         );
     }
 
@@ -1756,5 +1801,56 @@ unknown_key = ignored
         assert_eq!(cfg.live_log, Some(PathBuf::from("/tmp/blz-log.txt")));
         assert_eq!(cfg.log_dir, Some(PathBuf::from("/home/vitali/custom/logs")));
         assert_eq!(cfg.save_watch, Some(false));
+    }
+
+    #[test]
+    fn flags_aborted_and_short_runs_and_excludes_them_from_stats() {
+        let log = "\
+12/17 21:00:00.000  [D2Win/2] [D:\\jenkins\\CommonMain.cpp:354]: BUILD: 95041 -- UTC Time 2026-12-17 20:00:00
+12/17 21:00:10.000  [SaveSystem/4] [<>:0]: Mounting sork at c:/x in mode 4
+12/17 21:00:10.040  [SaveSystem/4] [<>:0]: Mounting Settings at c:/x in mode 4
+12/17 21:00:14.000  [Render/4] [<>:0]: Mesh vertex format is invalid. Filename: 'deer_shrine', Mesh: 'y'
+12/17 21:00:30.000  [SaveSystem/4] [<>:0]: Mounting sork at c:/x in mode 4
+12/17 21:00:30.040  [SaveSystem/4] [<>:0]: Mounting Settings at c:/x in mode 4
+12/17 21:00:38.500  [SaveSystem/4] [<>:0]: Mounting sork at c:/x in mode 4
+12/17 21:00:38.540  [SaveSystem/4] [<>:0]: Mounting Settings at c:/x in mode 4
+12/17 21:00:42.500  [Render/4] [<>:0]: Mesh vertex format is invalid. Filename: 'deer_shrine', Mesh: 'y'
+12/17 21:00:46.500  [SaveSystem/4] [<>:0]: Mounting sork at c:/x in mode 4
+12/17 21:00:46.540  [SaveSystem/4] [<>:0]: Mounting Settings at c:/x in mode 4
+12/17 21:03:00.000  [SaveSystem/4] [<>:0]: Mounting sork at c:/x in mode 4
+12/17 21:03:00.040  [SaveSystem/4] [<>:0]: Mounting Settings at c:/x in mode 4
+";
+        let sess = parse_blz_log_str(log, Some("sork"), 2026).expect("parsed");
+        assert_eq!(sess.runs.len(), 5);
+
+        // Run #1: session start (no cycle total, not aborted)
+        assert!(!sess.runs[0].is_aborted);
+        assert!(!sess.runs[0].is_afk());
+
+        // Run #2: normal 20s run (4s load + 16s ingame)
+        assert!(!sess.runs[1].is_aborted);
+        assert!(!sess.runs[1].is_afk());
+
+        // Run #3: 8.5s exit with no load_anchor -> aborted
+        assert!(sess.runs[2].is_aborted);
+        assert!(!sess.runs[2].is_afk());
+        assert_eq!(sess.runs[2].load_ms, None);
+        assert_eq!(sess.runs[2].ingame_ms, None);
+
+        // Run #4: 8.0s quick abort WITH load_anchor -> aborted (< MIN_RUN_MS)
+        assert!(sess.runs[3].is_aborted);
+        assert!(!sess.runs[3].is_afk());
+
+        // Run #5: >2m exit with no load_anchor -> AFK (not double-tagged abort)
+        assert!(sess.runs[4].is_town_afk);
+        assert!(sess.runs[4].is_afk());
+        assert!(!sess.runs[4].is_aborted);
+
+        let st = compute_stats(&sess.runs);
+        assert_eq!(st.best_s, Some(20.0));
+        assert_eq!(st.med_s, Some(20.0));
+        assert_eq!(st.load_med_s, Some(4.0));
+        assert_eq!(st.ingame_med_s, Some(16.0));
+        assert_eq!(st.afk_count, 1);
     }
 }
