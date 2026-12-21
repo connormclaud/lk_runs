@@ -107,13 +107,14 @@ save_watch = true
 | `--log-dir <DIR>` | `D2R_LOG_ARCHIVE_DIR` | `log_dir` | `${XDG_DATA_HOME:-$HOME/.local/share}/lk_runs/logs` |
 | `--save-dir <DIR>` | `D2R_SAVE_DIR` | `save_dir` | `~/.local/share/Steam/steamapps/compatdata/2536520/pfx/drive_c/users/steamuser/Saved Games/Diablo II Resurrected` |
 | `--no-save-watch` | — | `save_watch = false` | Enabled (`true`) |
+| `--afk-secs <SECS>` | `D2R_AFK_SECS` | `afk_secs` | `120` (`0` disables town AFK cap) |
 
 On Windows or Battle.net installs, point `--live-log` / `D2R_LOG` to your D2R installation's `blz-log.txt`.
 
 ## How metrics work
 
-- **Cycle boundary**: A run ends on a Save & Exit cluster (character save + `Settings` save within 250ms). Cycles longer than 120s are excluded from timing stats.
-- **Load vs In-Game**: Load time is measured from the previous Save & Exit to zone load (falling back to initial character mount). Loads over 10s are counted as **menu pauses** rather than clean load times.
+- **Cycle boundary**: A run ends on a Save & Exit cluster (character save + `Settings` save within 250ms). Cycles at or above `--afk-secs` (default `120s`, `0` to disable) are excluded as AFK, and cycles under `10s` are flagged as aborted.
+- **Load vs In-Game**: When a prompt initial character/stash save occurs within 10s of the previous Save & Exit, load time is measured to that save; otherwise the run is tracked by its full Save & Exit cycle time without fabricating a load/in-game split.
 - **Load `p10`**: 10th-percentile clean load time — approximates your hardware's true load floor.
 - **Stash**: Runs where a shared stash save (`*SharedStash*`) occurs mid-run are tagged `[stash]` so you can compare clean vs stash-trip medians.
 - **Drift**: Difference between the second-half median and first-half median of a session (negative = getting faster, positive = fatigue/slowdown).

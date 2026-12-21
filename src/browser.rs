@@ -369,12 +369,13 @@ impl BrowserApp {
         live_log: &Path,
         save_dir: Option<&Path>,
         character: Option<&str>,
+        town_afk_ms: Option<i64>,
     ) {
         let Some(idx) = self.selected_real_idx() else {
             return;
         };
         let (live, save_watcher) = if self.sessions[idx].is_live {
-            let mut ws = WatchState::new();
+            let mut ws = WatchState::with_town_afk_ms(town_afk_ms);
             ws.refresh(live_log, character);
             let sw = save_dir
                 .and_then(|dir| LiveWatcher::new(None, Some(dir), character))
@@ -478,7 +479,12 @@ fn event_loop(
                         KeyCode::Char('h') => app.toggle_hide_selected(query),
                         KeyCode::Char('a') => app.toggle_show_hidden(),
                         KeyCode::Enter => {
-                            app.enter_selected(live_log, query.save_dir.as_deref(), character)
+                            app.enter_selected(
+                                live_log,
+                                query.save_dir.as_deref(),
+                                character,
+                                query.town_afk_ms,
+                            )
                         }
                         _ => {}
                     }
@@ -889,9 +895,9 @@ fn draw_sessions_table(
             Constraint::Length(18),
             Constraint::Length(9),
             Constraint::Length(5),
-            Constraint::Length(6),
-            Constraint::Length(6),
-            Constraint::Length(10),
+            Constraint::Length(7),
+            Constraint::Length(7),
+            Constraint::Length(11),
             Constraint::Length(10),
             Constraint::Length(7),
             Constraint::Length(6),
@@ -1222,6 +1228,7 @@ mod tests {
             days: None,
             since: None,
             until: None,
+            town_afk_ms: Some(crate::TOWN_AFK_MS),
         }
     }
 
@@ -1262,7 +1269,7 @@ mod tests {
         assert!(list_txt.contains("Enter inspect"));
         assert!(list_txt.contains("h hide/unhide"));
 
-        app.enter_selected(&live_log, None, Some("sork"));
+        app.enter_selected(&live_log, None, Some("sork"), Some(crate::TOWN_AFK_MS));
         terminal
             .draw(|f| draw(f, &mut app, &live_log, Some("sork")))
             .unwrap();
@@ -1347,7 +1354,7 @@ mod tests {
         assert_eq!(app.summary.sessions, 2);
 
         // Pressing Enter on the 0-run live row opens live watch and populates when run #1 arrives
-        app.enter_selected(&live_log, None, Some("sork"));
+        app.enter_selected(&live_log, None, Some("sork"), Some(crate::TOWN_AFK_MS));
         std::fs::write(&live_log, sample_log(20, 1)).unwrap();
         if let ViewMode::Watch { live: Some(ws), .. } = &mut app.mode {
             ws.refresh(&live_log, Some("sork"));
@@ -1374,7 +1381,7 @@ mod tests {
 
         // Enter watch on live session, reopen client again, return to list -> archived + new live row
         app.select_last();
-        app.enter_selected(&live_log, None, Some("sork"));
+        app.enter_selected(&live_log, None, Some("sork"), Some(crate::TOWN_AFK_MS));
         std::fs::write(archive_dir.join("blz-log-2026-12-12_200000.txt"), sample_log(20, 3))
             .unwrap();
         std::fs::write(&live_log, sample_log(21, 1)).unwrap();

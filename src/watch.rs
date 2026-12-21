@@ -23,8 +23,8 @@ use ratatui::{
 };
 
 use crate::{
-    LogRun, MIN_RUN_MS, TOWN_AFK_MS, TimeBudget, compute_stats, format_compact_ms, format_duration,
-    parse_blz_log_str, time_budget,
+    LogRun, MIN_RUN_MS, TimeBudget, compute_stats, format_compact_ms, format_duration,
+    parse_blz_log_str_with_afk, time_budget,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -222,10 +222,16 @@ pub(crate) struct WatchState {
     last_stamp: Option<(u64, Option<SystemTime>)>,
     active_cluster: Option<PendingSaveCluster>,
     mid_stash_since_exit: bool,
+    town_afk_ms: Option<i64>,
 }
 
 impl WatchState {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
+        Self::with_town_afk_ms(Some(crate::TOWN_AFK_MS))
+    }
+
+    pub(crate) fn with_town_afk_ms(town_afk_ms: Option<i64>) -> Self {
         Self {
             session_start: None,
             runs: Vec::new(),
@@ -234,6 +240,7 @@ impl WatchState {
             last_stamp: None,
             active_cluster: None,
             mid_stash_since_exit: false,
+            town_afk_ms,
         }
     }
 
@@ -307,7 +314,9 @@ impl WatchState {
             let delta = exit_ms - pe;
             (delta > 0).then_some(delta)
         });
-        let is_town_afk = total_ms.is_some_and(|t| t >= TOWN_AFK_MS);
+        let is_town_afk = self
+            .town_afk_ms
+            .is_some_and(|cap| total_ms.is_some_and(|t| t >= cap));
         let is_aborted = !is_town_afk && total_ms.is_some_and(|t| t < MIN_RUN_MS);
 
         self.pending_runs.push(LogRun {
@@ -349,7 +358,9 @@ impl WatchState {
         };
         self.last_stamp = Some(stamp);
         let fallback_year = Local::now().year();
-        if let Some(sess) = parse_blz_log_str(&content, character, fallback_year) {
+        if let Some(sess) =
+            parse_blz_log_str_with_afk(&content, character, fallback_year, self.town_afk_ms)
+        {
             let session_changed = truncated
                 || self
                     .log_runs
@@ -374,8 +385,13 @@ impl WatchState {
     }
 }
 
-pub fn run(live_log: &Path, save_dir: Option<&Path>, character: Option<&str>) -> Result<()> {
-    let mut state = WatchState::new();
+pub fn run(
+    live_log: &Path,
+    save_dir: Option<&Path>,
+    character: Option<&str>,
+    town_afk_ms: Option<i64>,
+) -> Result<()> {
+    let mut state = WatchState::with_town_afk_ms(town_afk_ms);
     state.refresh(live_log, character);
 
     let mut terminal = ratatui::init();
@@ -603,23 +619,42 @@ pub(crate) fn draw_budget(f: &mut Frame, area: Rect, b: &TimeBudget) {
     } else {
         format!("AFK {:.0}%", afk_pct)
     };
-    let label = format!(" Load {:.0}% | InGame {:.0}% | {}", load_pct, ig_pct, afk_txt);
+    let has_load = b.load_s > 0.0;
+    let label = if has_load {
+        format!(" Load {:.0}% | InGame {:.0}% | {}", load_pct, ig_pct, afk_txt)
+    } else {
+        format!(" Active {:.0}% | {}", ig_pct, afk_txt)
+    };
     let bar_w = inner.width.saturating_sub(label.len() as u16 + 1) as usize;
 
-    let w_load = ((load_pct / 100.0) * bar_w as f64).round() as usize;
+    let w_load = if has_load {
+        ((load_pct / 100.0) * bar_w as f64).round() as usize
+    } else {
+        0
+    };
     let w_afk = (((afk_pct / 100.0) * bar_w as f64).round() as usize).min(bar_w.saturating_sub(w_load));
     let w_ig = bar_w.saturating_sub(w_load + w_afk);
 
-    let line = Line::from(vec![
-        Span::styled("█".repeat(w_load), Style::default().fg(Color::Cyan)),
-        Span::styled("█".repeat(w_ig), Style::default().fg(Color::Green)),
-        Span::styled("█".repeat(w_afk), Style::default().fg(Color::Yellow)),
-        Span::styled(format!(" Load {:.0}%", load_pct), Style::default().fg(Color::Cyan)),
-        Span::styled(" | ", Style::default().fg(Color::DarkGray)),
-        Span::styled(format!("InGame {:.0}%", ig_pct), Style::default().fg(Color::Green)),
-        Span::styled(" | ", Style::default().fg(Color::DarkGray)),
-        Span::styled(afk_txt, Style::default().fg(Color::Yellow)),
-    ]);
+    let line = if has_load {
+        Line::from(vec![
+            Span::styled("█".repeat(w_load), Style::default().fg(Color::Cyan)),
+            Span::styled("█".repeat(w_ig), Style::default().fg(Color::Green)),
+            Span::styled("█".repeat(w_afk), Style::default().fg(Color::Yellow)),
+            Span::styled(format!(" Load {:.0}%", load_pct), Style::default().fg(Color::Cyan)),
+            Span::styled(" | ", Style::default().fg(Color::DarkGray)),
+            Span::styled(format!("InGame {:.0}%", ig_pct), Style::default().fg(Color::Green)),
+            Span::styled(" | ", Style::default().fg(Color::DarkGray)),
+            Span::styled(afk_txt, Style::default().fg(Color::Yellow)),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled("█".repeat(w_ig), Style::default().fg(Color::Green)),
+            Span::styled("█".repeat(w_afk), Style::default().fg(Color::Yellow)),
+            Span::styled(format!(" Active {:.0}%", ig_pct), Style::default().fg(Color::Green)),
+            Span::styled(" | ", Style::default().fg(Color::DarkGray)),
+            Span::styled(afk_txt, Style::default().fg(Color::Yellow)),
+        ])
+    };
     f.render_widget(Paragraph::new(line), inner);
 }
 
@@ -1160,7 +1195,7 @@ fn draw_runs_table(
                 Constraint::Length(5),
                 Constraint::Length(8),
                 Constraint::Length(6),
-                Constraint::Length(6),
+                Constraint::Length(7),
                 Constraint::Length(6),
                 Constraint::Length(6),
                 Constraint::Min(10),
@@ -1369,10 +1404,10 @@ mod tests {
         assert_eq!(p.ingame_ms, None);
         assert!(p.has_stash);
 
-        // Now blz-log.txt flushes with deer_shrine + run #2 -> replaces provisional run seamlessly.
+        // Now blz-log.txt flushes with initial save + run #2 -> replaces provisional run seamlessly.
         let log_r2 = format!(
             "{log_r1}\
-12/13 18:58:29.550  [Render/4] [<>:0]: Mesh vertex format is invalid. Filename: 'deer_shrine'
+12/13 18:58:29.550  [SaveSystem/4] [<>:0]: Mounting sork at c:/path in mode 4
 12/13 18:58:45.000  [SaveSystem/4] [<>:0]: Mounting ModernSharedStashSoftCoreV2 at c:/path in mode 4
 12/13 18:58:54.601  [SaveSystem/4] [<>:0]: Mounting sork at c:/path in mode 4
 12/13 18:58:54.638  [SaveSystem/4] [<>:0]: Mounting Settings at c:/path in mode 4
@@ -1472,5 +1507,32 @@ mod tests {
         assert!(!saw_save_leak, "save_dir=None must not emit SaveFile events");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn watch_state_respects_custom_and_disabled_town_afk_ms() {
+        let t0 = NaiveDate::from_ymd_opt(2026, 12, 21)
+            .unwrap()
+            .and_hms_opt(3, 0, 0)
+            .unwrap();
+        let t1 = t0 + chrono::Duration::seconds(180);
+
+        let mut ws_600 = WatchState::with_town_afk_ms(Some(600_000));
+        ws_600.record_save_event(SaveFileKind::Char, t0);
+        ws_600.record_save_event(SaveFileKind::Settings, t0);
+        ws_600.record_save_event(SaveFileKind::Char, t1);
+        ws_600.record_save_event(SaveFileKind::Settings, t1);
+        assert_eq!(ws_600.runs.len(), 2);
+        assert_eq!(ws_600.runs[1].total_ms, Some(180_000));
+        assert!(!ws_600.runs[1].is_afk());
+        assert!(!ws_600.runs[1].is_aborted);
+
+        let mut ws_none = WatchState::with_town_afk_ms(None);
+        ws_none.record_save_event(SaveFileKind::Char, t0);
+        ws_none.record_save_event(SaveFileKind::Settings, t0);
+        ws_none.record_save_event(SaveFileKind::Char, t1);
+        ws_none.record_save_event(SaveFileKind::Settings, t1);
+        assert_eq!(ws_none.runs.len(), 2);
+        assert!(!ws_none.runs[1].is_afk());
     }
 }

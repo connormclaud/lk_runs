@@ -50,6 +50,10 @@ struct Args {
     #[arg(long, default_value_t = 1)]
     min_runs: usize,
 
+    /// Exclude runs at or above this many seconds as AFK (0 disables town AFK cap)
+    #[arg(long, env = "D2R_AFK_SECS")]
+    afk_secs: Option<u64>,
+
     /// Only include sessions from the last N days
     #[arg(long)]
     days: Option<i64>,
@@ -270,7 +274,6 @@ enum RawEvent {
     SaveChar(NaiveDateTime, i64),
     SaveSettings(NaiveDateTime, i64),
     SaveSharedStash(NaiveDateTime, i64),
-    ZoneMesh(i64),
 }
 
 fn default_config_path() -> PathBuf {
@@ -288,6 +291,7 @@ struct FileConfig {
     live_log: Option<PathBuf>,
     save_dir: Option<PathBuf>,
     save_watch: Option<bool>,
+    afk_secs: Option<u64>,
 }
 
 fn expand_tilde(raw: &str, home: Option<&Path>) -> PathBuf {
@@ -338,6 +342,11 @@ fn parse_config_str(content: &str, home: Option<&Path>) -> FileConfig {
             "save_watch" => {
                 if let Ok(b) = val.parse::<bool>() {
                     cfg.save_watch = Some(b);
+                }
+            }
+            "afk_secs" => {
+                if let Ok(s) = val.parse::<u64>() {
+                    cfg.afk_secs = Some(s);
                 }
             }
             _ => {}
@@ -406,10 +415,28 @@ fn parse_line_ts(line: &str, year: i32) -> Option<NaiveDateTime> {
     Some(NaiveDateTime::new(date, time))
 }
 
+pub(crate) fn resolve_town_afk_ms(afk_secs: Option<u64>) -> Option<i64> {
+    match afk_secs {
+        Some(0) => None,
+        Some(s) => Some(i64::try_from(s).unwrap_or(i64::MAX).saturating_mul(1_000)),
+        None => Some(TOWN_AFK_MS),
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn parse_blz_log_str(
     content: &str,
     character: Option<&str>,
     fallback_year: i32,
+) -> Option<LogSession> {
+    parse_blz_log_str_with_afk(content, character, fallback_year, Some(TOWN_AFK_MS))
+}
+
+pub(crate) fn parse_blz_log_str_with_afk(
+    content: &str,
+    character: Option<&str>,
+    fallback_year: i32,
+    town_afk_ms: Option<i64>,
 ) -> Option<LogSession> {
     let mut year = fallback_year;
     let mut session_start: Option<NaiveDateTime> = None;
@@ -429,9 +456,7 @@ pub(crate) fn parse_blz_log_str(
             continue;
         }
 
-        let is_save = line.contains("[SaveSystem/4]") && line.contains(" in mode 4");
-        let is_mesh = line.contains("deer_shrine");
-        if !is_save && !is_mesh {
+        if !(line.contains("[SaveSystem/4]") && line.contains(" in mode 4")) {
             continue;
         }
 
@@ -453,9 +478,7 @@ pub(crate) fn parse_blz_log_str(
         }
 
         let ms = dt.and_utc().timestamp_millis();
-        if is_mesh {
-            raw_events.push(RawEvent::ZoneMesh(ms));
-        } else if let Some(name) = parse_mount_name(line) {
+        if let Some(name) = parse_mount_name(line) {
             if name.eq_ignore_ascii_case("Settings") {
                 raw_events.push(RawEvent::SaveSettings(dt, ms));
             } else if name.to_ascii_lowercase().contains("sharedstash") {
@@ -466,119 +489,87 @@ pub(crate) fn parse_blz_log_str(
         }
     }
 
-    #[derive(Debug)]
-    enum TimelineEvent {
-        Save(SaveCluster),
-        Mesh(i64),
-    }
-
-    let mut timeline: Vec<TimelineEvent> = Vec::new();
+    let mut clusters: Vec<SaveCluster> = Vec::new();
     for ev in raw_events {
-        match ev {
-            RawEvent::ZoneMesh(ms) => {
-                let dup =
-                    matches!(timeline.last(), Some(TimelineEvent::Mesh(prev)) if ms - prev < 500);
-                if !dup {
-                    timeline.push(TimelineEvent::Mesh(ms));
-                }
-            }
-            RawEvent::SaveChar(dt, ms)
-            | RawEvent::SaveSettings(dt, ms)
-            | RawEvent::SaveSharedStash(dt, ms) => {
-                let is_char = matches!(ev, RawEvent::SaveChar(_, _));
-                let is_settings = matches!(ev, RawEvent::SaveSettings(_, _));
-                let is_stash = matches!(ev, RawEvent::SaveSharedStash(_, _));
-                let merged = match timeline.last_mut() {
-                    Some(TimelineEvent::Save(c)) if ms - c.end_ms <= CLUSTER_WINDOW_MS => {
-                        c.end_ms = ms;
-                        c.has_char |= is_char;
-                        c.has_settings |= is_settings;
-                        c.has_shared_stash |= is_stash;
-                        true
-                    }
-                    _ => false,
-                };
-                if !merged {
-                    timeline.push(TimelineEvent::Save(SaveCluster {
-                        start_ms: ms,
-                        end_ms: ms,
-                        start_dt: dt,
-                        has_char: is_char,
-                        has_settings: is_settings,
-                        has_shared_stash: is_stash,
-                    }));
-                }
-            }
+        let (dt, ms, is_char, is_settings, is_stash) = match ev {
+            RawEvent::SaveChar(dt, ms) => (dt, ms, true, false, false),
+            RawEvent::SaveSettings(dt, ms) => (dt, ms, false, true, false),
+            RawEvent::SaveSharedStash(dt, ms) => (dt, ms, false, false, true),
+        };
+        if let Some(c) = clusters.last_mut()
+            && ms - c.end_ms <= CLUSTER_WINDOW_MS
+        {
+            c.end_ms = ms;
+            c.has_char |= is_char;
+            c.has_settings |= is_settings;
+            c.has_shared_stash |= is_stash;
+        } else {
+            clusters.push(SaveCluster {
+                start_ms: ms,
+                end_ms: ms,
+                start_dt: dt,
+                has_char: is_char,
+                has_settings: is_settings,
+                has_shared_stash: is_stash,
+            });
         }
     }
 
     let mut runs: Vec<LogRun> = Vec::new();
     let mut prev_exit_ms: Option<i64> = None;
-    let mut current_mesh_ms: Option<i64> = None;
     let mut current_enter_ms: Option<i64> = None;
     let mut mid_stash_saves: usize = 0;
 
-    for ev in timeline {
-        match ev {
-            TimelineEvent::Mesh(ms) => {
-                if current_mesh_ms.is_none() {
-                    current_mesh_ms = Some(ms);
+    for c in clusters {
+        if c.has_char && c.has_settings {
+            let exit_ms = c.start_ms;
+            let load_anchor =
+                current_enter_ms.filter(|&e| prev_exit_ms.is_none_or(|pe| e - pe <= MENU_AFK_MS));
+
+            let total_ms = prev_exit_ms.and_then(|pe| {
+                let dt = exit_ms - pe;
+                (dt > 0).then_some(dt)
+            });
+            let load_ms = match (prev_exit_ms, load_anchor) {
+                (Some(pe), Some(la)) => {
+                    let dt = la - pe;
+                    (dt > 0).then_some(dt)
                 }
+                _ => None,
+            };
+            let ingame_ms = load_anchor.and_then(|la| {
+                let dt = exit_ms - la;
+                (dt > 0).then_some(dt)
+            });
+            let is_menu_afk = load_ms.is_some_and(|l| l > MENU_AFK_MS);
+            let is_town_afk = town_afk_ms.is_some_and(|cap| {
+                ingame_ms.is_some_and(|ig| ig >= cap)
+                    || (load_anchor.is_none() && total_ms.is_some_and(|t| t >= cap))
+            });
+            let is_aborted = !is_menu_afk
+                && !is_town_afk
+                && total_ms.is_some_and(|t| t < MIN_RUN_MS);
+
+            runs.push(LogRun {
+                exit_dt: c.start_dt,
+                total_ms,
+                load_ms,
+                ingame_ms,
+                has_stash: mid_stash_saves > 0,
+                is_menu_afk,
+                is_town_afk,
+                is_aborted,
+            });
+
+            prev_exit_ms = Some(exit_ms);
+            current_enter_ms = None;
+            mid_stash_saves = 0;
+        } else {
+            if (c.has_char || c.has_shared_stash) && current_enter_ms.is_none() {
+                current_enter_ms = Some(c.start_ms);
             }
-            TimelineEvent::Save(c) => {
-                if c.has_char && c.has_settings {
-                    let exit_ms = c.start_ms;
-                    let load_anchor = match (current_mesh_ms, current_enter_ms) {
-                        (Some(m), Some(e)) => Some(m.min(e)),
-                        (m, e) => m.or(e),
-                    };
-
-                    let total_ms = prev_exit_ms.and_then(|pe| {
-                        let dt = exit_ms - pe;
-                        (dt > 0).then_some(dt)
-                    });
-                    let load_ms = match (prev_exit_ms, load_anchor) {
-                        (Some(pe), Some(la)) => {
-                            let dt = la - pe;
-                            (dt > 0).then_some(dt)
-                        }
-                        _ => None,
-                    };
-                    let ingame_ms = load_anchor.and_then(|la| {
-                        let dt = exit_ms - la;
-                        (dt > 0).then_some(dt)
-                    });
-                    let is_menu_afk = load_ms.is_some_and(|l| l > MENU_AFK_MS);
-                    let is_town_afk = ingame_ms.is_some_and(|ig| ig >= TOWN_AFK_MS)
-                        || (load_anchor.is_none()
-                            && total_ms.is_some_and(|t| t >= TOWN_AFK_MS));
-                    let is_aborted = !is_menu_afk
-                        && !is_town_afk
-                        && total_ms.is_some_and(|t| load_anchor.is_none() || t < MIN_RUN_MS);
-
-                    runs.push(LogRun {
-                        exit_dt: c.start_dt,
-                        total_ms,
-                        load_ms,
-                        ingame_ms,
-                        has_stash: mid_stash_saves > 0,
-                        is_menu_afk,
-                        is_town_afk,
-                        is_aborted,
-                    });
-
-                    prev_exit_ms = Some(exit_ms);
-                    current_mesh_ms = None;
-                    current_enter_ms = None;
-                    mid_stash_saves = 0;
-                } else {
-                    if (c.has_char || c.has_shared_stash) && current_enter_ms.is_none() {
-                        current_enter_ms = Some(c.start_ms);
-                    }
-                    if c.has_shared_stash {
-                        mid_stash_saves += 1;
-                    }
-                }
+            if c.has_shared_stash {
+                mid_stash_saves += 1;
             }
         }
     }
@@ -641,6 +632,7 @@ pub(crate) struct SessionQuery {
     pub(crate) days: Option<i64>,
     pub(crate) since: Option<NaiveDate>,
     pub(crate) until: Option<NaiveDate>,
+    pub(crate) town_afk_ms: Option<i64>,
 }
 
 impl SessionQuery {
@@ -650,6 +642,7 @@ impl SessionQuery {
             &self.live_log,
             self.character.as_deref(),
             include_hidden,
+            self.town_afk_ms,
         )?;
         let cutoff_dt = self
             .days
@@ -686,6 +679,7 @@ fn load_log_sessions(
     live_log: &Path,
     character: Option<&str>,
     include_hidden: bool,
+    town_afk_ms: Option<i64>,
 ) -> Result<Vec<LogSession>> {
     let mut paths: Vec<(PathBuf, bool, bool)> = Vec::new();
     let mut hidden_paths: Vec<(PathBuf, bool, bool)> = Vec::new();
@@ -723,7 +717,8 @@ fn load_log_sessions(
         let Ok(content) = fs::read_to_string(&path) else {
             continue;
         };
-        if let Some(mut sess) = parse_blz_log_str(&content, character, fallback_year)
+        if let Some(mut sess) =
+            parse_blz_log_str_with_afk(&content, character, fallback_year, town_afk_ms)
             && seen_starts.insert(sess.start_dt)
         {
             sess.source = path;
@@ -955,15 +950,25 @@ fn format_budget_bar(b: &TimeBudget, afk_count: usize, width: usize) -> String {
         format!("AFK {ap:.0}%")
     };
 
-    format!(
-        "{}{}{}  {}  {}  {}",
-        "█".repeat(wl).cyan(),
-        "█".repeat(wi).green(),
-        "█".repeat(wa).yellow(),
-        format!("Load {lp:.0}%").cyan(),
-        format!("InGame {ip:.0}%").green(),
-        afk_label.yellow()
-    )
+    if b.load_s > 0.0 {
+        format!(
+            "{}{}{}  {}  {}  {}",
+            "█".repeat(wl).cyan(),
+            "█".repeat(wi).green(),
+            "█".repeat(wa).yellow(),
+            format!("Load {lp:.0}%").cyan(),
+            format!("InGame {ip:.0}%").green(),
+            afk_label.yellow()
+        )
+    } else {
+        format!(
+            "{}{}  {}  {}",
+            "█".repeat(wi).green(),
+            "█".repeat(wa).yellow(),
+            format!("Active {ip:.0}%").green(),
+            afk_label.yellow()
+        )
+    }
 }
 
 pub(crate) fn format_duration(total_s: i64) -> String {
@@ -1074,6 +1079,7 @@ fn probe_pending_save_run(
     character: Option<&str>,
     last_log_exit: Option<NaiveDateTime>,
     session_header: Option<NaiveDateTime>,
+    town_afk_ms: Option<i64>,
 ) -> Option<LogRun> {
     let dir = watch::resolve_watch_dir(save_dir)?;
     let settings_dt = file_mtime_local(&dir.join("Settings.json"))?;
@@ -1099,7 +1105,7 @@ fn probe_pending_save_run(
         let delta = exit_ms - pe.and_utc().timestamp_millis();
         (delta > 0).then_some(delta)
     });
-    let is_town_afk = total_ms.is_some_and(|t| t >= TOWN_AFK_MS);
+    let is_town_afk = town_afk_ms.is_some_and(|cap| total_ms.is_some_and(|t| t >= cap));
     let is_aborted = !is_town_afk && total_ms.is_some_and(|t| t < MIN_RUN_MS);
     Some(LogRun {
         exit_dt,
@@ -1143,19 +1149,29 @@ fn format_hud_line(runs: &[LogRun]) -> String {
     parts.join("  ")
 }
 
-fn build_hud_line(live_log: &Path, save_dir: Option<&Path>, character: Option<&str>) -> String {
+fn build_hud_line(
+    live_log: &Path,
+    save_dir: Option<&Path>,
+    character: Option<&str>,
+    town_afk_ms: Option<i64>,
+) -> String {
     let Ok(content) = fs::read_to_string(live_log) else {
         return "waiting...".to_string();
     };
     let fallback_year = Local::now().year();
     let header_dt = parse_session_header_dt(&content, fallback_year);
-    let mut runs = parse_blz_log_str(&content, character, fallback_year)
+    let mut runs = parse_blz_log_str_with_afk(&content, character, fallback_year, town_afk_ms)
         .map(|s| s.runs)
         .unwrap_or_default();
 
     if let Some(dir) = save_dir
-        && let Some(pending) =
-            probe_pending_save_run(dir, character, runs.last().map(|r| r.exit_dt), header_dt)
+        && let Some(pending) = probe_pending_save_run(
+            dir,
+            character,
+            runs.last().map(|r| r.exit_dt),
+            header_dt,
+            town_afk_ms,
+        )
     {
         runs.push(pending);
     }
@@ -1179,13 +1195,17 @@ fn main() -> Result<()> {
     });
     let char_opt = args.char.or(cfg.char);
     let character = char_opt.as_deref();
+    let town_afk_ms = resolve_town_afk_ms(args.afk_secs.or(cfg.afk_secs));
 
     if args.watch {
-        return watch::run(&live_log, save_dir.as_deref(), character);
+        return watch::run(&live_log, save_dir.as_deref(), character, town_afk_ms);
     }
 
     if args.hud {
-        println!("{}", build_hud_line(&live_log, save_dir.as_deref(), character));
+        println!(
+            "{}",
+            build_hud_line(&live_log, save_dir.as_deref(), character, town_afk_ms)
+        );
         return Ok(());
     }
 
@@ -1203,6 +1223,7 @@ fn main() -> Result<()> {
         days: args.days,
         since: args.since,
         until: args.until,
+        town_afk_ms,
     };
     let mut filtered = query.load(interactive || args.all, interactive)?;
 
@@ -1511,17 +1532,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_load_ingame_stash_and_menu_pause() {
+    fn parses_load_ingame_stash_and_ignores_late_midrun_save() {
         let log = "\
 12/8 22:21:42.805  [D2Win/2] [D:\\jenkins\\CommonMain.cpp:354]: BUILD: 95041 -- UTC Time 2026-12-08 21:21:42
 12/8 22:24:12.410  [SaveSystem/4] [<>:0]: Mounting sork at c:/path in mode 4
 12/8 22:24:12.448  [SaveSystem/4] [<>:0]: Mounting Settings at c:/path in mode 4
-12/8 22:24:18.129  [Render/4] [<>:0]: Mesh vertex format is invalid. Filename: 'deer_shrine'
 12/8 22:24:19.052  [SaveSystem/4] [<>:0]: Mounting sork at c:/path in mode 4
 12/8 22:24:36.698  [SaveSystem/4] [<>:0]: Mounting ModernSharedStashSoftCoreV2 at c:/path in mode 4
 12/8 22:24:39.750  [SaveSystem/4] [<>:0]: Mounting sork at c:/path in mode 4
 12/8 22:24:39.791  [SaveSystem/4] [<>:0]: Mounting Settings at c:/path in mode 4
-12/8 22:24:55.750  [Render/4] [<>:0]: Mesh vertex format is invalid. Filename: 'deer_shrine'
 12/8 22:24:56.750  [SaveSystem/4] [<>:0]: Mounting sork at c:/path in mode 4
 12/8 22:25:12.750  [SaveSystem/4] [<>:0]: Mounting sork at c:/path in mode 4
 12/8 22:25:12.780  [SaveSystem/4] [<>:0]: Mounting Settings at c:/path in mode 4
@@ -1529,52 +1548,49 @@ mod tests {
         let sess = parse_blz_log_str(log, Some("sork"), 2026).expect("session");
         assert_eq!(sess.runs.len(), 3);
 
+        // Run 2: prompt initial save at +6.642s (<= 10s) gives load/ingame split + stash tag.
         let r2 = &sess.runs[1];
         assert_eq!(r2.total_ms, Some(27_340));
-        assert_eq!(r2.load_ms, Some(5_719));
+        assert_eq!(r2.load_ms, Some(6_642));
         assert!(!r2.is_afk());
         assert!(r2.has_stash);
 
+        // Run 3: mid-run save at +17s (> 10s) is not trusted as load_anchor -> unsplit active cycle.
         let r3 = &sess.runs[2];
-        assert_eq!(r3.load_ms, Some(16_000));
-        assert!(r3.is_menu_afk);
-        assert!(r3.is_afk());
+        assert_eq!(r3.total_ms, Some(33_000));
+        assert_eq!(r3.load_ms, None);
+        assert_eq!(r3.ingame_ms, None);
+        assert!(!r3.is_afk());
+        assert!(!r3.is_aborted);
         assert!(!r3.has_stash);
 
         let st = compute_stats(&sess.runs);
-        assert_eq!(st.afk_count, 1);
-        assert_eq!(st.load_p10_s, Some(5.719));
-        // Menu AFK run is excluded from active median (only r2 = 27.34s)
-        assert!((st.med_s.unwrap() - 27.34).abs() < 1e-3);
-        // Wall pace spans all 2 cycles over 60.34s
-        assert!(st.wall_rph > 0.0 && st.wall_rph < st.rph);
+        assert_eq!(st.afk_count, 0);
+        assert_eq!(st.load_p10_s, Some(6.642));
+        assert!((st.med_s.unwrap() - 30.17).abs() < 1e-2);
 
         let b = time_budget(&sess.runs);
-        assert!((b.load_s - 5.719).abs() < 1e-3);
-        assert!((b.afk_s - 16.0).abs() < 1e-3);
-        assert!(b.ingame_s > 30.0);
+        assert!((b.load_s - 6.642).abs() < 1e-3);
+        assert!((b.afk_s - 0.0).abs() < 1e-3);
         assert!((b.total_s - st.wall_s).abs() < 1e-3);
     }
 
     #[test]
-    fn tracks_uncapped_menu_and_town_afk_and_earliest_anchor() {
+    fn tracks_town_afk_with_and_without_load_anchor() {
         let log = "\
 12/12 20:00:00.000  [SaveSystem/4] [<>:0]: Mounting sork at c:/path in mode 4
 12/12 20:00:00.040  [SaveSystem/4] [<>:0]: Mounting Settings at c:/path in mode 4
 12/12 20:00:05.000  [SaveSystem/4] [<>:0]: Mounting sork at c:/path in mode 4
 12/12 20:00:05.010  [SaveSystem/4] [<>:0]: Mounting ModernSharedStashSoftCoreV2 at c:/path in mode 4
-12/12 20:02:10.000  [Render/4] [<>:0]: Mesh vertex format is invalid. Filename: 'deer_shrine'
 12/12 20:02:30.000  [SaveSystem/4] [<>:0]: Mounting sork at c:/path in mode 4
 12/12 20:02:30.040  [SaveSystem/4] [<>:0]: Mounting Settings at c:/path in mode 4
-12/12 20:05:30.000  [Render/4] [<>:0]: Mesh vertex format is invalid. Filename: 'deer_shrine'
 12/12 20:05:50.000  [SaveSystem/4] [<>:0]: Mounting sork at c:/path in mode 4
 12/12 20:05:50.040  [SaveSystem/4] [<>:0]: Mounting Settings at c:/path in mode 4
 ";
         let sess = parse_blz_log_str(log, Some("sork"), 2026).expect("session");
         assert_eq!(sess.runs.len(), 3);
 
-        // Run 2: stashed at +5s, stayed in town until +130s, exited at +150s
-        // Earliest anchor (+5s) -> clean load (5s), town AFK (145s >= 120s)
+        // Run 2: stashed at +5s, exited at +150s -> clean load (5s), town AFK (145s >= 120s)
         let r2 = &sess.runs[1];
         assert_eq!(r2.load_ms, Some(5_000));
         assert_eq!(r2.ingame_ms, Some(145_000));
@@ -1582,18 +1598,19 @@ mod tests {
         assert!(r2.is_town_afk);
         assert!(r2.is_afk());
 
-        // Run 3: 180s menu AFK (>120s uncapped) + 20s normal in-game
+        // Run 3: 200s with no load_anchor -> town AFK (>= 120s)
         let r3 = &sess.runs[2];
-        assert_eq!(r3.load_ms, Some(180_000));
-        assert_eq!(r3.ingame_ms, Some(20_000));
-        assert!(r3.is_menu_afk);
-        assert!(!r3.is_town_afk);
+        assert_eq!(r3.load_ms, None);
+        assert_eq!(r3.ingame_ms, None);
+        assert_eq!(r3.total_ms, Some(200_000));
+        assert!(!r3.is_menu_afk);
+        assert!(r3.is_town_afk);
         assert!(r3.is_afk());
 
         let b = time_budget(&sess.runs);
         assert!((b.load_s - 5.0).abs() < 1e-3);
-        assert!((b.ingame_s - 20.0).abs() < 1e-3);
-        assert!((b.afk_s - 325.0).abs() < 1e-3);
+        assert!((b.ingame_s - 0.0).abs() < 1e-3);
+        assert!((b.afk_s - 345.0).abs() < 1e-3);
         assert!((b.total_s - 350.0).abs() < 1e-3);
     }
 
@@ -1757,11 +1774,11 @@ mod tests {
         fs::write(&log_path, &log_with_older_run).unwrap();
 
         // With save_dir enabled, detects unflushed run #2 immediately.
-        let with_save = build_hud_line(&log_path, Some(&save_dir), Some("sork"));
+        let with_save = build_hud_line(&log_path, Some(&save_dir), Some("sork"), Some(TOWN_AFK_MS));
         assert!(with_save.starts_with("#2  "), "got: {with_save}");
 
         // With save_dir disabled (--no-save-watch), shows only logged run #1.
-        let without_save = build_hud_line(&log_path, None, Some("sork"));
+        let without_save = build_hud_line(&log_path, None, Some("sork"), Some(TOWN_AFK_MS));
         assert_eq!(without_save, "#1");
 
         // If blz-log.txt already has a newer header and 0 runs (stale saves), don't emit phantom run.
@@ -1773,7 +1790,7 @@ mod tests {
         );
         fs::write(&log_path, fresh_log_no_runs).unwrap();
         assert_eq!(
-            build_hud_line(&log_path, Some(&save_dir), Some("sork")),
+            build_hud_line(&log_path, Some(&save_dir), Some("sork"), Some(TOWN_AFK_MS)),
             "waiting..."
         );
 
@@ -1789,6 +1806,7 @@ save_dir = "~/SynologyDrive/games/Diablo II Resurrected"
 live_log = '/tmp/blz-log.txt'
 log_dir = ~/custom/logs
 save_watch = false
+afk_secs = 600
 unknown_key = ignored
 "#;
         let home = Path::new("/home/vitali");
@@ -1801,6 +1819,7 @@ unknown_key = ignored
         assert_eq!(cfg.live_log, Some(PathBuf::from("/tmp/blz-log.txt")));
         assert_eq!(cfg.log_dir, Some(PathBuf::from("/home/vitali/custom/logs")));
         assert_eq!(cfg.save_watch, Some(false));
+        assert_eq!(cfg.afk_secs, Some(600));
     }
 
     #[test]
@@ -1809,12 +1828,12 @@ unknown_key = ignored
 12/17 21:00:00.000  [D2Win/2] [D:\\jenkins\\CommonMain.cpp:354]: BUILD: 95041 -- UTC Time 2026-12-17 20:00:00
 12/17 21:00:10.000  [SaveSystem/4] [<>:0]: Mounting sork at c:/x in mode 4
 12/17 21:00:10.040  [SaveSystem/4] [<>:0]: Mounting Settings at c:/x in mode 4
-12/17 21:00:14.000  [Render/4] [<>:0]: Mesh vertex format is invalid. Filename: 'deer_shrine', Mesh: 'y'
+12/17 21:00:14.000  [SaveSystem/4] [<>:0]: Mounting sork at c:/x in mode 4
 12/17 21:00:30.000  [SaveSystem/4] [<>:0]: Mounting sork at c:/x in mode 4
 12/17 21:00:30.040  [SaveSystem/4] [<>:0]: Mounting Settings at c:/x in mode 4
 12/17 21:00:38.500  [SaveSystem/4] [<>:0]: Mounting sork at c:/x in mode 4
 12/17 21:00:38.540  [SaveSystem/4] [<>:0]: Mounting Settings at c:/x in mode 4
-12/17 21:00:42.500  [Render/4] [<>:0]: Mesh vertex format is invalid. Filename: 'deer_shrine', Mesh: 'y'
+12/17 21:00:42.500  [SaveSystem/4] [<>:0]: Mounting sork at c:/x in mode 4
 12/17 21:00:46.500  [SaveSystem/4] [<>:0]: Mounting sork at c:/x in mode 4
 12/17 21:00:46.540  [SaveSystem/4] [<>:0]: Mounting Settings at c:/x in mode 4
 12/17 21:03:00.000  [SaveSystem/4] [<>:0]: Mounting sork at c:/x in mode 4
@@ -1831,7 +1850,7 @@ unknown_key = ignored
         assert!(!sess.runs[1].is_aborted);
         assert!(!sess.runs[1].is_afk());
 
-        // Run #3: 8.5s exit with no load_anchor -> aborted
+        // Run #3: 8.5s exit with no load_anchor -> aborted (< MIN_RUN_MS)
         assert!(sess.runs[2].is_aborted);
         assert!(!sess.runs[2].is_afk());
         assert_eq!(sess.runs[2].load_ms, None);
@@ -1852,5 +1871,85 @@ unknown_key = ignored
         assert_eq!(st.load_med_s, Some(4.0));
         assert_eq!(st.ingame_med_s, Some(16.0));
         assert_eq!(st.afk_count, 1);
+    }
+
+    #[test]
+    fn parses_non_lk_runs_without_mesh_late_saves_and_custom_afk_cap() {
+        let log = "\
+12/21 03:12:00.000  [D2Win/2] [D:\\jenkins\\CommonMain.cpp:354]: BUILD: 95041 -- UTC Time 2026-12-21 02:12:00
+12/21 03:12:10.000  [SaveSystem/4] [<>:0]: Mounting smite at c:/x in mode 4
+12/21 03:12:10.040  [SaveSystem/4] [<>:0]: Mounting Settings at c:/x in mode 4
+12/21 03:12:38.000  [SaveSystem/4] [<>:0]: Mounting smite at c:/x in mode 4
+12/21 03:12:38.040  [SaveSystem/4] [<>:0]: Mounting Settings at c:/x in mode 4
+12/21 03:13:18.000  [SaveSystem/4] [<>:0]: Mounting smite at c:/x in mode 4
+12/21 03:15:46.000  [SaveSystem/4] [<>:0]: Mounting smite at c:/x in mode 4
+12/21 03:15:46.040  [SaveSystem/4] [<>:0]: Mounting Settings at c:/x in mode 4
+12/21 03:15:59.000  [SaveSystem/4] [<>:0]: Mounting smite at c:/x in mode 4
+12/21 03:15:59.005  [SaveSystem/4] [<>:0]: Mounting ModernSharedStashSoftCoreV2 at c:/x in mode 4
+12/21 03:19:50.000  [SaveSystem/4] [<>:0]: Mounting smite at c:/x in mode 4
+12/21 03:19:50.040  [SaveSystem/4] [<>:0]: Mounting Settings at c:/x in mode 4
+12/21 03:19:57.000  [SaveSystem/4] [<>:0]: Mounting smite at c:/x in mode 4
+12/21 03:19:57.040  [SaveSystem/4] [<>:0]: Mounting Settings at c:/x in mode 4
+";
+        // With 10-minute AFK cap (600s), the 3 valid cycles count cleanly and the 7s exit aborts.
+        let sess = parse_blz_log_str_with_afk(log, Some("smite"), 2026, resolve_town_afk_ms(Some(600)))
+            .expect("parsed");
+        assert_eq!(sess.runs.len(), 5);
+
+        // Run #2: 28s with no load_anchor -> valid cycle, NOT aborted
+        let r2 = &sess.runs[1];
+        assert_eq!(r2.total_ms, Some(28_000));
+        assert_eq!(r2.load_ms, None);
+        assert_eq!(r2.ingame_ms, None);
+        assert!(!r2.is_aborted);
+        assert!(!r2.is_afk());
+
+        // Run #3: 3m08s with mid-run autosave at +40s -> NOT menu AFK, NOT town AFK (< 600s)
+        let r3 = &sess.runs[2];
+        assert_eq!(r3.total_ms, Some(188_000));
+        assert_eq!(r3.load_ms, None);
+        assert_eq!(r3.ingame_ms, None);
+        assert!(!r3.is_menu_afk);
+        assert!(!r3.is_town_afk);
+        assert!(!r3.is_aborted);
+
+        // Run #4: 4m04s with stash save at +13s -> NOT menu AFK, NOT town AFK (< 600s)
+        let r4 = &sess.runs[3];
+        assert_eq!(r4.total_ms, Some(244_000));
+        assert_eq!(r4.load_ms, None);
+        assert_eq!(r4.ingame_ms, None);
+        assert!(r4.has_stash);
+        assert!(!r4.is_menu_afk);
+        assert!(!r4.is_town_afk);
+        assert!(!r4.is_aborted);
+
+        // Run #5: 7s -> aborted (< MIN_RUN_MS)
+        assert!(sess.runs[4].is_aborted);
+
+        // Downstream stats and budget on unsplit runs
+        let st = compute_stats(&sess.runs);
+        assert_eq!(st.best_s, Some(28.0));
+        assert_eq!(st.med_s, Some(188.0));
+        assert_eq!(st.load_med_s, None);
+        assert_eq!(st.ingame_med_s, None);
+        assert_eq!(st.afk_count, 0);
+        assert!((st.active_s - 460.0).abs() < 1e-3);
+        let b = time_budget(&sess.runs);
+        assert_eq!(b.load_s, 0.0);
+        assert!((b.ingame_s - 460.0).abs() < 1e-3);
+        assert!(format_hud_line(&sess.runs[..4]).contains("4m04s (+56.0s)"));
+
+        // With afk_secs = 0 (None), town AFK is disabled end-to-end while <10s still aborts.
+        let no_afk = parse_blz_log_str_with_afk(log, Some("smite"), 2026, resolve_town_afk_ms(Some(0)))
+            .expect("parsed");
+        assert!(!no_afk.runs[2].is_afk());
+        assert!(!no_afk.runs[3].is_afk());
+        assert!(no_afk.runs[4].is_aborted);
+
+        // With default 120s cap, runs #3 and #4 are town AFK, while run #2 (28s) is still valid.
+        let default_sess = parse_blz_log_str(log, Some("smite"), 2026).expect("parsed");
+        assert!(!default_sess.runs[1].is_excluded());
+        assert!(default_sess.runs[2].is_town_afk && !default_sess.runs[2].is_menu_afk);
+        assert!(default_sess.runs[3].is_town_afk && !default_sess.runs[3].is_menu_afk);
     }
 }
